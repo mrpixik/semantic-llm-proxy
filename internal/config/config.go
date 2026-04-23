@@ -1,0 +1,37 @@
+package config
+
+import (
+	"log"
+	"time"
+
+	"github.com/caarlos0/env/v11"
+	"github.com/joho/godotenv"
+)
+
+type Config struct {
+	Env        string `env:"ENVIRONMENT"`
+	HTTPServer `envPrefix:"HTTP_"`
+}
+
+type HTTPServer struct {
+	Port            string        `env:"PORT" envDefault:"8080"`
+	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT" envDefault:"30s"`
+	ReadTimeout     time.Duration `env:"READ_TIMEOUT" envDefault:"10s"`
+	WriteTimeout    time.Duration `env:"WRITE_TIMEOUT" envDefault:"15s"`
+	IdleTimeout     time.Duration `env:"IDLE_TIMEOUT" envDefault:"60s"`
+}
+
+func MustLoad() Config {
+	if err := godotenv.Load(); err != nil {
+		log.Fatal("error loading .env file")
+	}
+	var config Config
+	err := env.Parse(&config)
+
+	if err != nil {
+		log.Fatalf("error parsing config: \n%s", err.Error())
+	}
+
+	return config
+
+}
