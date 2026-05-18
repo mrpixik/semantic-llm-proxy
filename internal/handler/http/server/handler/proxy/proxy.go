@@ -12,7 +12,7 @@ import (
 
 // mockgen -source="internal/handler/http/server/handler/proxy/proxy.go" -destination="internal/handler/http/server/handler/proxy/mocks/mock_proxy_service.go"
 type proxyService interface {
-	Complete(context.Context, *dto.ChatCompletionRequest) (*dto.ChatCompletionResponse, error)
+	Complete(context.Context, *dto.ChatCompletionRequest) (*dto.ChatCompletionResponse, bool, error)
 }
 
 type proxyHandler struct {
@@ -30,10 +30,16 @@ func (ph *proxyHandler) Post(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := ph.service.Complete(r.Context(), &req)
+	resp, hit, err := ph.service.Complete(r.Context(), &req)
 	if err != nil {
 		adapters.WriteServiceError(w, err)
 		return
+	}
+
+	if hit {
+		w.Header().Set("X-Cache", "hit")
+	} else {
+		w.Header().Set("X-Cache", "miss")
 	}
 
 	w.Header().Set("Content-Type", "application/json")

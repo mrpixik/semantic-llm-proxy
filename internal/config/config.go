@@ -13,6 +13,7 @@ type Config struct {
 	HTTP      HTTPServer `envPrefix:"HTTP_"`
 	LLM       LLM        `envPrefix:"LLM_"`
 	Embedding Embedding  `envPrefix:"EMBEDDING_"`
+	Cache     Cache      `envPrefix:"CACHE_"`
 }
 
 type HTTPServer struct {
@@ -34,6 +35,11 @@ type Embedding struct {
 	Model          string        `env:"MODEL" envDefault:"nomic-embed-text"`
 	Dim            int           `env:"DIM" envDefault:"768"`
 	RequestTimeout time.Duration `env:"REQUEST_TIMEOUT" envDefault:"10s"`
+}
+
+type Cache struct {
+	Threshold  float32 `env:"THRESHOLD" envDefault:"0.85"`
+	MaxEntries int     `env:"MAX_ENTRIES" envDefault:"1000"`
 }
 
 func MustLoad() Config {

@@ -19,13 +19,14 @@ import (
 
 type fakeProxyService struct {
 	resp   *dto.ChatCompletionResponse
+	hit    bool
 	err    error
 	gotReq *dto.ChatCompletionRequest
 }
 
-func (f *fakeProxyService) Complete(_ context.Context, req *dto.ChatCompletionRequest) (*dto.ChatCompletionResponse, error) {
+func (f *fakeProxyService) Complete(_ context.Context, req *dto.ChatCompletionRequest) (*dto.ChatCompletionResponse, bool, error) {
 	f.gotReq = req
-	return f.resp, f.err
+	return f.resp, f.hit, f.err
 }
 
 func TestProxyHandler_Post_InvalidJSON(t *testing.T) {
@@ -39,7 +40,7 @@ func TestProxyHandler_Post_InvalidJSON(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "invalid JSON")
 }
 
-func TestProxyHandler_Post_Success(t *testing.T) {
+func TestProxyHandler_Post_CacheMiss_SetsHeader(t *testing.T) {
 	want := &dto.ChatCompletionResponse{
 		Id:    "cmpl-1",
 		Model: "llama3.2",
@@ -47,7 +48,7 @@ func TestProxyHandler_Post_Success(t *testing.T) {
 			{Index: 0, Message: dto.Message{Role: "assistant", Content: "hello"}, FinishReason: "stop"},
 		},
 	}
-	svc := &fakeProxyService{resp: want}
+	svc := &fakeProxyService{resp: want, hit: false}
 	h := proxyhandler.NewProxyHandler(svc)
 
 	body, err := json.Marshal(dto.ChatCompletionRequest{
@@ -62,6 +63,7 @@ func TestProxyHandler_Post_Success(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+	assert.Equal(t, "miss", w.Header().Get("X-Cache"))
 
 	var got dto.ChatCompletionResponse
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
@@ -70,6 +72,25 @@ func TestProxyHandler_Post_Success(t *testing.T) {
 
 	require.NotNil(t, svc.gotReq)
 	assert.Equal(t, "llama3.2", svc.gotReq.Model)
+}
+
+func TestProxyHandler_Post_CacheHit_SetsHeader(t *testing.T) {
+	want := &dto.ChatCompletionResponse{
+		Id:      "cached-1",
+		Choices: []dto.Choice{{Message: dto.Message{Role: "assistant", Content: "from cache"}}},
+	}
+	svc := &fakeProxyService{resp: want, hit: true}
+	h := proxyhandler.NewProxyHandler(svc)
+
+	body, err := json.Marshal(dto.ChatCompletionRequest{Messages: []dto.Message{{Role: "user", Content: "hi"}}})
+	require.NoError(t, err)
+
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	h.Post(w, r)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "hit", w.Header().Get("X-Cache"))
 }
 
 func TestProxyHandler_Post_ServiceErrorMapped(t *testing.T) {
@@ -81,7 +102,9 @@ func TestProxyHandler_Post_ServiceErrorMapped(t *testing.T) {
 		{"llm unavailable → 502", service.ErrLLMUnavailable, http.StatusBadGateway},
 		{"llm timeout → 504", service.ErrLLMTimeout, http.StatusGatewayTimeout},
 		{"empty messages → 400", service.ErrEmptyMessages, http.StatusBadRequest},
+		{"empty user message → 400", service.ErrEmptyUserMessage, http.StatusBadRequest},
 		{"streaming → 400", service.ErrStreamingNotSupported, http.StatusBadRequest},
+		{"embedding unavailable → 502", service.ErrEmbeddingUnavailable, http.StatusBadGateway},
 		{"internal → 500", service.ErrInternalError, http.StatusInternalServerError},
 	}
 
@@ -95,6 +118,7 @@ func TestProxyHandler_Post_ServiceErrorMapped(t *testing.T) {
 			w := httptest.NewRecorder()
 			h.Post(w, r)
 			assert.Equal(t, tt.wantStatus, w.Code)
+			assert.Empty(t, w.Header().Get("X-Cache"), "X-Cache must not be set on error")
 		})
 	}
 }

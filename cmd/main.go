@@ -11,6 +11,7 @@ import (
 
 	"semantic-llm-proxy/internal/adapters/logger"
 	"semantic-llm-proxy/internal/adapters/logger/sl"
+	"semantic-llm-proxy/internal/cache/memory"
 	"semantic-llm-proxy/internal/config"
 	"semantic-llm-proxy/internal/handler/http/server"
 	proxyhandler "semantic-llm-proxy/internal/handler/http/server/handler/proxy"
@@ -35,8 +36,12 @@ func main() {
 	embeddingClient := ollama.NewEmbeddingClient(cfg.Embedding.BaseURL, cfg.Embedding.Model, cfg.Embedding.RequestTimeout)
 	log.Info("provider lay is initialized")
 
+	// Cache
+	cacheStore := memory.NewStore(cfg.Cache.MaxEntries)
+	log.Info("cache initialized")
+
 	// Service lay
-	proxyService := proxy.NewProxyService(log, llmClient, embeddingClient)
+	proxyService := proxy.NewProxyService(log, llmClient, embeddingClient, cacheStore, cfg.Cache.Threshold)
 	log.Info("service lay is initialized")
 
 	// Controller lay
