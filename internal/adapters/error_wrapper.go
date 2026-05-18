@@ -18,10 +18,15 @@ var serviceErrorMap = map[error]errorMeta{
 	// Request validation
 	service.ErrInvalidRequest:        {server.ErrInvalidRequest, http.StatusBadRequest},
 	service.ErrEmptyMessages:         {server.ErrEmptyMessages, http.StatusBadRequest},
+	service.ErrEmptyUserMessage:      {server.ErrEmptyUserMessage, http.StatusBadRequest},
 	service.ErrStreamingNotSupported: {server.ErrStreamingNotSupported, http.StatusBadRequest},
 	// LLM
 	service.ErrLLMUnavailable: {server.ErrLLMUnavailable, http.StatusBadGateway},
 	service.ErrLLMTimeout:     {server.ErrLLMTimeout, http.StatusGatewayTimeout},
+	// Embedding
+	service.ErrEmbeddingUnavailable: {server.ErrEmbeddingUnavailable, http.StatusBadGateway},
+	service.ErrEmbeddingTimeout:     {server.ErrEmbeddingTimeout, http.StatusGatewayTimeout},
+	service.ErrEmbeddingEmpty:       {server.ErrEmbeddingEmpty, http.StatusBadGateway},
 	// Default
 	service.ErrInternalError: {server.ErrInternalError, http.StatusInternalServerError},
 }

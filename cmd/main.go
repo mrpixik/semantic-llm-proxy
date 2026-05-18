@@ -32,10 +32,11 @@ func main() {
 
 	// Provider lay
 	llmClient := ollama.NewLLMClient(cfg.LLM.BaseURL, cfg.LLM.Model, cfg.LLM.RequestTimeout)
+	embeddingClient := ollama.NewEmbeddingClient(cfg.Embedding.BaseURL, cfg.Embedding.Model, cfg.Embedding.RequestTimeout)
 	log.Info("provider lay is initialized")
 
 	// Service lay
-	proxyService := proxy.NewProxyService(llmClient)
+	proxyService := proxy.NewProxyService(log, llmClient, embeddingClient)
 	log.Info("service lay is initialized")
 
 	// Controller lay

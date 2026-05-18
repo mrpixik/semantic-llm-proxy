@@ -23,9 +23,13 @@ func TestWriteServiceError_KnownErrorsMappedToStatuses(t *testing.T) {
 	}{
 		{"invalid request", service.ErrInvalidRequest, http.StatusBadRequest},
 		{"empty messages", service.ErrEmptyMessages, http.StatusBadRequest},
+		{"empty user message", service.ErrEmptyUserMessage, http.StatusBadRequest},
 		{"streaming not supported", service.ErrStreamingNotSupported, http.StatusBadRequest},
 		{"llm unavailable", service.ErrLLMUnavailable, http.StatusBadGateway},
 		{"llm timeout", service.ErrLLMTimeout, http.StatusGatewayTimeout},
+		{"embedding unavailable", service.ErrEmbeddingUnavailable, http.StatusBadGateway},
+		{"embedding timeout", service.ErrEmbeddingTimeout, http.StatusGatewayTimeout},
+		{"embedding empty", service.ErrEmbeddingEmpty, http.StatusBadGateway},
 		{"internal", service.ErrInternalError, http.StatusInternalServerError},
 	}
 

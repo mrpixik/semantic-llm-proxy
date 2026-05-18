@@ -10,3 +10,7 @@ import (
 type LLMProvider interface {
 	Complete(context.Context, *dto.ChatCompletionRequest) (*dto.ChatCompletionResponse, error)
 }
+
+type EmbeddingProvider interface {
+	Embed(context.Context, string) ([]float32, error)
+}

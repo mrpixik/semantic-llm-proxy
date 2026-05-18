@@ -9,9 +9,10 @@ import (
 )
 
 type Config struct {
-	Env  string     `env:"ENVIRONMENT"`
-	HTTP HTTPServer `envPrefix:"HTTP_"`
-	LLM  LLM        `envPrefix:"LLM_"`
+	Env       string     `env:"ENVIRONMENT"`
+	HTTP      HTTPServer `envPrefix:"HTTP_"`
+	LLM       LLM        `envPrefix:"LLM_"`
+	Embedding Embedding  `envPrefix:"EMBEDDING_"`
 }
 
 type HTTPServer struct {
@@ -26,6 +27,13 @@ type LLM struct {
 	BaseURL        string        `env:"BASE_URL" envDefault:"http://localhost:11434/v1"`
 	Model          string        `env:"MODEL" envDefault:"llama3.2"`
 	RequestTimeout time.Duration `env:"REQUEST_TIMEOUT" envDefault:"60s"`
+}
+
+type Embedding struct {
+	BaseURL        string        `env:"BASE_URL" envDefault:"http://localhost:11434/v1"`
+	Model          string        `env:"MODEL" envDefault:"nomic-embed-text"`
+	Dim            int           `env:"DIM" envDefault:"768"`
+	RequestTimeout time.Duration `env:"REQUEST_TIMEOUT" envDefault:"10s"`
 }
 
 func MustLoad() Config {
