@@ -27,4 +27,24 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 ## Конфигурация
 
-См. `.env`. Основные переменные: `ENVIRONMENT`, `HTTP_PORT`, `LLM_BASE_URL`, `LLM_MODEL`.
+См. `.env`. Основные переменные: `ENVIRONMENT`, `HTTP_PORT`, `LLM_BASE_URL`, `LLM_MODEL`,
+`EMBEDDING_MODEL`, `CACHE_THRESHOLD`, `CACHE_MAX_ENTRIES`.
+
+## Эндпоинты
+
+- `POST /v1/chat/completions` — OpenAI-совместимый chat. Ответ содержит хедер `X-Cache: hit|miss`.
+- `GET  /stats` — счётчики (requests, hits, misses, hit_rate) и латентности (p50, p95) отдельно по hit/miss.
+- `GET  /ping`, `HEAD /healthcheck`.
+
+## Бенчмарк семантического кэша
+
+В одном терминале — прокси:
+```bash
+make run
+```
+В другом — прогон семантически кластеризованных запросов:
+```bash
+make bench
+```
+По завершении из `/stats` распечатывается hit rate и сравнение латентности hit / miss.
+Запросы лежат в [test/smoke/queries.json](test/smoke/queries.json) — 6 кластеров по 4 переформулировки.

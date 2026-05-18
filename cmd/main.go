@@ -15,6 +15,8 @@ import (
 	"semantic-llm-proxy/internal/config"
 	"semantic-llm-proxy/internal/handler/http/server"
 	proxyhandler "semantic-llm-proxy/internal/handler/http/server/handler/proxy"
+	statshandler "semantic-llm-proxy/internal/handler/http/server/handler/stats"
+	"semantic-llm-proxy/internal/observability"
 	"semantic-llm-proxy/internal/provider/ollama"
 	"semantic-llm-proxy/internal/service/proxy"
 )
@@ -40,16 +42,21 @@ func main() {
 	cacheStore := memory.NewStore(cfg.Cache.MaxEntries)
 	log.Info("cache initialized")
 
+	// Metrics
+	metrics := observability.NewMetrics()
+	log.Info("metrics initialized")
+
 	// Service lay
-	proxyService := proxy.NewProxyService(log, llmClient, embeddingClient, cacheStore, cfg.Cache.Threshold)
+	proxyService := proxy.NewProxyService(log, llmClient, embeddingClient, cacheStore, metrics, cfg.Cache.Threshold)
 	log.Info("service lay is initialized")
 
 	// Controller lay
 	proxyHandler := proxyhandler.NewProxyHandler(proxyService)
+	statsHandler := statshandler.NewStatsHandler(metrics)
 	log.Info("controller lay is initialized")
 
 	// ROUTER & SERVER
-	r := server.InitRouter(log, proxyHandler)
+	r := server.InitRouter(log, proxyHandler, statsHandler)
 
 	srv := &http.Server{
 		Addr:    ":" + cfg.HTTP.Port,

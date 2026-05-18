@@ -1,0 +1,114 @@
+\usepackage{float}
+\documentclass[a4paper,12pt]{article}
+\input{parts/preambule}
+	
+	\begin{document}
+    % ...
+    % \newpage
+    \input{parts/0.referat}
+
+    \newpage
+    
+	\tableofcontents
+	\setcounter{page}{3}
+
+  \newpage
+	\anonsection{Введение}
+	\input{parts/1. introduction}
+	
+	
+	\newpage
+	\section{Аналитическая часть}
+	\input{parts/2. analytical_part}
+
+\newpage
+	
+	\section{Теоретическая часть}
+	\input{parts/3. theory_part}
+	
+\newpage
+
+	\section{Проектирование системы}
+	\input{parts/4. engineer_part}
+
+\newpage
+
+	\section{Реализация прототипа}
+	\input{parts/5}
+
+\newpage
+
+	\section{Экспериментальная часть}
+	\input{parts/6}
+
+\newpage
+
+	\section{Заключение}
+	\input{parts/7. conclusion}
+
+\newpage
+\newpage
+	
+\begin{thebibliography}{9}
+    \addcontentsline{toc}{section}{\refname}
+
+    \bibitem{volman2016}
+    Вольман~М.~А.
+    Математическое моделирование процессов, связанных с отравлением ядерного реактора ксеноном //
+    Электроэнергетика глазами молодежи--2016.
+    2016. С.~43--44.
+
+    \bibitem{gerasimov1982}
+    Герасимов~А.~С., Рудик~А.~П.
+    Отравление реактора ксеноном-135.
+    М.: Энергоиздат, 1982. 95~с.
+
+    \bibitem{zweifel1977}
+    Цвайфель~П.~Ф.
+    Физика реакторов.
+    М.: Атомиздат, 1977. 279~с.
+
+    \bibitem{ryabov2006}
+    Рябов~Н.~А., Семенов~А.~А.
+    Исследование точечной модели ксеноновых колебаний //
+    Известия высших учебных заведений. Ядерная энергетика.
+    2006. №~2. С.~66--73.
+
+    \bibitem{semenov2015}
+    Семенов~В.~К., Вольман~М.~А.
+    К вопросу о ксеноновых колеSбаниях в ядерном реакторе //
+    Вестник Ивановского государственного энергетического университета.
+    2015. Т.~2. С.~15--20.
+
+    \bibitem{emelyanov1975}
+    Емельянов~И.~Я., Гаврилов~П.~А., Селиверстов~Б.~Н.
+    Управление и безопасность ядерных энергетических реакторов.
+    М., 1975. 280~с.
+
+    \bibitem{rudik1979}
+    Рудик~А.~П.
+    Оптимизация физических характеристик ядерных реакторов.
+    М.: Атомиздат, 1979. 278~с.
+
+    \bibitem{numpy}
+    NumPy Documentation.
+    URL: https://numpy.org/doc/stable/
+
+    \bibitem{matplotlib}
+    Matplotlib: Visualization with Python.
+    URL: https://matplotlib.org/stable/users/index
+
+    \bibitem{python}
+    Python.
+    URL: https://www.python.org
+
+\end{thebibliography}
+
+
+
+\newpage
+
+  \anonsection{Приложение}
+  \input{parts/8. addition}
+  
+\end{document}

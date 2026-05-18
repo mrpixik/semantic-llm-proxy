@@ -1,0 +1,22 @@
+\subsection{Общая архитектура прокси-сервера}
+\begin{itemize}
+    \item Компоненты системы (HTTP-handler, embedding pipeline, cache store, LLM-forwarder)
+    \item Взаимодействие компонентов
+    \item Общая схема обработки запроса
+\end{itemize}
+
+\subsection{Потоки данных и алгоритмы обработки}
+\begin{itemize}
+    \item Pipeline обработки входящего запроса
+    \item Алгоритм поиска в кэше (nearest neighbor search)
+    \item Логика принятия решения (cache hit / fallback к LLM)
+\end{itemize}
+
+\subsection{Выбор технологий и инструментов}
+\begin{itemize}
+    \item Язык программирования Go
+    \item HTTP-фреймворки (net/http, chi)
+    \item Использование внешней embedding-модели
+    \item Выбор хранилища (in-memory / vector DB)
+\end{itemize}
+

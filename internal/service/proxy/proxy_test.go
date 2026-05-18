@@ -2,6 +2,7 @@ package proxy_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,6 +72,14 @@ func (f *fakeCacheStore) Store(_ context.Context, vec []float32, resp dto.ChatCo
 	return f.storeErr
 }
 
+type fakeMetrics struct {
+	hits   atomic.Int64
+	misses atomic.Int64
+}
+
+func (f *fakeMetrics) RecordHit(time.Duration)  { f.hits.Add(1) }
+func (f *fakeMetrics) RecordMiss(time.Duration) { f.misses.Add(1) }
+
 // ---- хелперы ----
 
 type completer interface {
@@ -78,7 +87,11 @@ type completer interface {
 }
 
 func newSvc(llm *fakeLLMProvider, emb *fakeEmbedder, cache *fakeCacheStore) completer {
-	return proxy.NewProxyService(noopLogger{}, llm, emb, cache, 0.85)
+	return proxy.NewProxyService(noopLogger{}, llm, emb, cache, &fakeMetrics{}, 0.85)
+}
+
+func newSvcWithMetrics(llm *fakeLLMProvider, emb *fakeEmbedder, cache *fakeCacheStore, m *fakeMetrics) completer {
+	return proxy.NewProxyService(noopLogger{}, llm, emb, cache, m, 0.85)
 }
 
 func userMessages() []dto.Message {
@@ -220,6 +233,34 @@ func TestProxyService_Complete_LLMErrorPropagated(t *testing.T) {
 	_, _, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
 
 	require.ErrorIs(t, err, service.ErrLLMUnavailable)
+}
+
+func TestProxyService_Complete_RecordsHitInMetrics(t *testing.T) {
+	cache := &fakeCacheStore{entry: cachedResp("Paris"), hit: true}
+	m := &fakeMetrics{}
+	svc := newSvcWithMetrics(&fakeLLMProvider{}, &fakeEmbedder{vec: []float32{0.1}}, cache, m)
+
+	_, _, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
+
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), m.hits.Load())
+	assert.Equal(t, int64(0), m.misses.Load())
+}
+
+func TestProxyService_Complete_RecordsMissInMetrics(t *testing.T) {
+	m := &fakeMetrics{}
+	svc := newSvcWithMetrics(
+		&fakeLLMProvider{resp: &dto.ChatCompletionResponse{Id: "r"}},
+		&fakeEmbedder{vec: []float32{0.1}},
+		&fakeCacheStore{hit: false},
+		m,
+	)
+
+	_, _, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
+
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), m.hits.Load())
+	assert.Equal(t, int64(1), m.misses.Load())
 }
 
 func TestProxyService_Complete_CacheStoreErrorIsNonFatal(t *testing.T) {

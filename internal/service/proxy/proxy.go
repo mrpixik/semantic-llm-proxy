@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"semantic-llm-proxy/internal/adapters/logger"
 	"semantic-llm-proxy/internal/domain/dto"
@@ -15,6 +16,7 @@ type proxyService struct {
 	llm       dep.LLMProvider
 	embedder  dep.EmbeddingProvider
 	cache     dep.CacheStore
+	metrics   dep.Metrics
 	threshold float32
 }
 
@@ -23,6 +25,7 @@ func NewProxyService(
 	llm dep.LLMProvider,
 	embedder dep.EmbeddingProvider,
 	cache dep.CacheStore,
+	metrics dep.Metrics,
 	threshold float32,
 ) *proxyService {
 	return &proxyService{
@@ -30,6 +33,7 @@ func NewProxyService(
 		llm:       llm,
 		embedder:  embedder,
 		cache:     cache,
+		metrics:   metrics,
 		threshold: threshold,
 	}
 }
@@ -49,6 +53,8 @@ func (ps *proxyService) Complete(ctx context.Context, req *dto.ChatCompletionReq
 		return nil, false, service.ErrEmptyUserMessage
 	}
 
+	start := time.Now()
+
 	embedding, err := ps.embedder.Embed(ctx, userMsg)
 	if err != nil {
 		return nil, false, err
@@ -64,6 +70,7 @@ func (ps *proxyService) Complete(ctx context.Context, req *dto.ChatCompletionReq
 		return nil, false, service.ErrInternalError
 	}
 	if hit {
+		ps.metrics.RecordHit(time.Since(start))
 		ps.log.Info("cache hit")
 		return &entry.Response, true, nil
 	}
@@ -77,6 +84,7 @@ func (ps *proxyService) Complete(ctx context.Context, req *dto.ChatCompletionReq
 		ps.log.Warn("cache store failed", slog.String("err", storeErr.Error()))
 	}
 
+	ps.metrics.RecordMiss(time.Since(start))
 	ps.log.Info("cache miss, response stored")
 
 	return resp, false, nil

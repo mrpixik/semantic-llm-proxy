@@ -1,4 +1,4 @@
-.PHONY: help run build test test-cover test-race tidy vet fmt clean smoke
+.PHONY: help run build test test-cover test-race tidy vet fmt clean smoke bench
 
 APP_NAME := semantic-llm-proxy
 BIN_DIR  := bin
@@ -34,3 +34,6 @@ clean: ## Remove build artifacts
 
 smoke: ## Send a sample chat request to the running proxy (server must be up)
 	curl -s -X POST http://localhost:8080/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"llama3.2\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hi in 3 words\"}]}"
+
+bench: ## Run the semantic-cache smoke benchmark (proxy must be up)
+	go run ./test/smoke

@@ -1,0 +1,58 @@
+{
+  "clusters": [
+    {
+      "topic": "capital_france",
+      "queries": [
+        "What is the capital of France?",
+        "Tell me the capital city of France",
+        "Name the French capital",
+        "Which city is the capital of France?"
+      ]
+    },
+    {
+      "topic": "capital_japan",
+      "queries": [
+        "What is the capital of Japan?",
+        "Name the Japanese capital",
+        "Which city is the capital of Japan?",
+        "Tell me Japan's capital city"
+      ]
+    },
+    {
+      "topic": "simple_math",
+      "queries": [
+        "What is 2 plus 2?",
+        "Calculate the sum of 2 and 2",
+        "Add two and two together",
+        "How much is 2 + 2?"
+      ]
+    },
+    {
+      "topic": "go_language",
+      "queries": [
+        "What is the Go programming language?",
+        "Tell me about Golang",
+        "Describe Go language briefly",
+        "Explain what Go is"
+      ]
+    },
+    {
+      "topic": "weather_today",
+      "queries": [
+        "How is the weather today?",
+        "What's today's weather like?",
+        "Describe today's weather",
+        "Tell me about the weather today"
+      ]
+    },
+    {
+      "topic": "world_war_two",
+      "queries": [
+        "When did World War 2 end?",
+        "Year of WWII ending",
+        "When was the end of the Second World War?",
+        "What year did World War II finish?"
+      ]
+    }
+  ]
+}
