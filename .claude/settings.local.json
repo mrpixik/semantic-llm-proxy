@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(gh api repos/mrpixik/courier-service/git/trees/master?recursive=1 | ConvertFrom-Json | Select-Object -ExpandProperty tree | Where-Object { $_.path -match '\\\\.go$' } | Select-Object -ExpandProperty path)",
+      "PowerShell($r = Invoke-RestMethod -Uri \"https://api.github.com/repos/mrpixik/courier-service\"; $r.default_branch)"
+    ]
+  }
+}

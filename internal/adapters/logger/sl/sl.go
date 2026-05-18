@@ -4,8 +4,8 @@ import (
 	"log/slog"
 	"os"
 
-	"github.com/avito-internships/test-backend-1-mrpixik/internal/adapters/logger"
-	"github.com/avito-internships/test-backend-1-mrpixik/pkg/logger/sl/handlers/slogpretty"
+	"semantic-llm-proxy/internal/adapters/logger"
+	"semantic-llm-proxy/pkg/logger/sl/handlers/slogpretty"
 )
 
 type SlogLogger struct {

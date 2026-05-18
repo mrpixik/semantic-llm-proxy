@@ -9,8 +9,9 @@ import (
 )
 
 type Config struct {
-	Env        string `env:"ENVIRONMENT"`
-	HTTPServer `envPrefix:"HTTP_"`
+	Env  string     `env:"ENVIRONMENT"`
+	HTTP HTTPServer `envPrefix:"HTTP_"`
+	LLM  LLM        `envPrefix:"LLM_"`
 }
 
 type HTTPServer struct {
@@ -19,6 +20,12 @@ type HTTPServer struct {
 	ReadTimeout     time.Duration `env:"READ_TIMEOUT" envDefault:"10s"`
 	WriteTimeout    time.Duration `env:"WRITE_TIMEOUT" envDefault:"15s"`
 	IdleTimeout     time.Duration `env:"IDLE_TIMEOUT" envDefault:"60s"`
+}
+
+type LLM struct {
+	BaseURL        string        `env:"BASE_URL" envDefault:"http://localhost:11434/v1"`
+	Model          string        `env:"MODEL" envDefault:"llama3.2"`
+	RequestTimeout time.Duration `env:"REQUEST_TIMEOUT" envDefault:"60s"`
 }
 
 func MustLoad() Config {
@@ -33,5 +40,4 @@ func MustLoad() Config {
 	}
 
 	return config
-
 }
