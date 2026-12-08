@@ -15,6 +15,9 @@ type Metrics struct {
 	hits   atomic.Int64
 	misses atomic.Int64
 
+	evictedCapacity atomic.Int64
+	evictedExpired  atomic.Int64
+
 	mu            sync.Mutex
 	hitLatencies  []time.Duration
 	missLatencies []time.Duration
@@ -22,6 +25,17 @@ type Metrics struct {
 
 func NewMetrics() *Metrics {
 	return &Metrics{}
+}
+
+// RecordEviction учитывает вытесненные записи: reason — "capacity" (кэш переполнен)
+// или "expired" (истёк TTL). Прочие причины игнорируются.
+func (m *Metrics) RecordEviction(reason string, n int) {
+	switch reason {
+	case "capacity":
+		m.evictedCapacity.Add(int64(n))
+	case "expired":
+		m.evictedExpired.Add(int64(n))
+	}
 }
 
 func (m *Metrics) RecordHit(d time.Duration) {
@@ -61,16 +75,27 @@ func (m *Metrics) Snapshot() Snapshot {
 		HitRate:     hitRate,
 		HitLatency:  latencyStats(hitLat),
 		MissLatency: latencyStats(missLat),
+		Evictions: EvictionStats{
+			Capacity: m.evictedCapacity.Load(),
+			Expired:  m.evictedExpired.Load(),
+		},
 	}
 }
 
 type Snapshot struct {
-	Requests    int64        `json:"requests"`
-	Hits        int64        `json:"hits"`
-	Misses      int64        `json:"misses"`
-	HitRate     float64      `json:"hit_rate"`
-	HitLatency  LatencyStats `json:"hit_latency"`
-	MissLatency LatencyStats `json:"miss_latency"`
+	Requests    int64         `json:"requests"`
+	Hits        int64         `json:"hits"`
+	Misses      int64         `json:"misses"`
+	HitRate     float64       `json:"hit_rate"`
+	HitLatency  LatencyStats  `json:"hit_latency"`
+	MissLatency LatencyStats  `json:"miss_latency"`
+	Evictions   EvictionStats `json:"evictions"`
+}
+
+// EvictionStats — сколько записей удалено из кэша и почему.
+type EvictionStats struct {
+	Capacity int64 `json:"capacity"` // вытеснены при переполнении
+	Expired  int64 `json:"expired"`  // удалены по истечении TTL
 }
 
 type LatencyStats struct {

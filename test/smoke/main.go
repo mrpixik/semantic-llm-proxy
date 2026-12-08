@@ -49,13 +49,20 @@ type latencyStats struct {
 }
 
 type snapshot struct {
-	Requests     int64        `json:"requests"`
-	Hits         int64        `json:"hits"`
-	Misses       int64        `json:"misses"`
-	HitRate      float64      `json:"hit_rate"`
-	HitLatency   latencyStats `json:"hit_latency"`
-	MissLatency  latencyStats `json:"miss_latency"`
-	CacheEntries *int64       `json:"cache_entries"`
+	Requests        int64        `json:"requests"`
+	Hits            int64        `json:"hits"`
+	Misses          int64        `json:"misses"`
+	HitRate         float64      `json:"hit_rate"`
+	HitLatency      latencyStats `json:"hit_latency"`
+	MissLatency     latencyStats `json:"miss_latency"`
+	CacheType       string       `json:"cache_type"`
+	CachePolicy     string       `json:"cache_policy"`
+	CacheMaxEntries int          `json:"cache_max_entries"`
+	CacheEntries    *int64       `json:"cache_entries"`
+	Evictions       struct {
+		Capacity int64 `json:"capacity"`
+		Expired  int64 `json:"expired"`
+	} `json:"evictions"`
 }
 
 // chatResult — то, что бенч узнаёт о кэше из заголовков ответа.
@@ -221,8 +228,16 @@ func printReport(s snapshot, t hitTotals) {
 	fmt.Printf(" Cache misses:    %d\n", s.Misses)
 	fmt.Printf(" Hit rate:        %.1f%%\n", s.HitRate*100)
 	if s.CacheEntries != nil {
-		fmt.Printf(" Cache entries:   %d\n", *s.CacheEntries)
+		fmt.Printf(" Cache entries:   %d", *s.CacheEntries)
+		if s.CacheMaxEntries > 0 {
+			fmt.Printf(" of %d", s.CacheMaxEntries)
+		}
+		fmt.Println()
 	}
+	if s.CachePolicy != "" {
+		fmt.Printf(" Cache:           %s, policy %s\n", s.CacheType, s.CachePolicy)
+	}
+	fmt.Printf(" Evictions:       %d by capacity, %d expired\n", s.Evictions.Capacity, s.Evictions.Expired)
 	fmt.Println("----------------------------------------------------")
 	verified := t.hits - t.earlierHits
 	correct := verified - t.falseHits

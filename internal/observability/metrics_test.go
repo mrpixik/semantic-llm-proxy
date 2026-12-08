@@ -85,6 +85,18 @@ func TestMetrics_SnapshotIsImmutableCopy(t *testing.T) {
 	assert.Equal(t, int64(2), s2.Hits)
 }
 
+func TestMetrics_RecordsEvictionsByReason(t *testing.T) {
+	m := observability.NewMetrics()
+	m.RecordEviction("capacity", 3)
+	m.RecordEviction("expired", 2)
+	m.RecordEviction("capacity", 1)
+	m.RecordEviction("unknown", 5) // игнорируется
+
+	s := m.Snapshot()
+	assert.Equal(t, int64(4), s.Evictions.Capacity)
+	assert.Equal(t, int64(2), s.Evictions.Expired)
+}
+
 func TestSnapshot_JSONShape(t *testing.T) {
 	m := observability.NewMetrics()
 	m.RecordHit(15 * time.Millisecond)
@@ -96,10 +108,14 @@ func TestSnapshot_JSONShape(t *testing.T) {
 	// проверяем, что ключи именно те, что ждёт фронт/потребитель
 	var asMap map[string]any
 	require.NoError(t, json.Unmarshal(raw, &asMap))
-	for _, k := range []string{"requests", "hits", "misses", "hit_rate", "hit_latency", "miss_latency"} {
+	for _, k := range []string{"requests", "hits", "misses", "hit_rate", "hit_latency", "miss_latency", "evictions"} {
 		_, ok := asMap[k]
 		assert.True(t, ok, "missing key %q in snapshot JSON", k)
 	}
+	ev, ok := asMap["evictions"].(map[string]any)
+	require.True(t, ok, "evictions must be a JSON object")
+	assert.Contains(t, ev, "capacity")
+	assert.Contains(t, ev, "expired")
 
 	for _, lat := range []string{"hit_latency", "miss_latency"} {
 		latMap, ok := asMap[lat].(map[string]any)

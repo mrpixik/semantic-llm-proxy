@@ -8,6 +8,8 @@ import (
 
 	"github.com/caarlos0/env/v11"
 	"github.com/joho/godotenv"
+
+	"semantic-llm-proxy/internal/cache/eviction"
 )
 
 // Виды хранилища семантического кэша (CACHE_TYPE).
@@ -51,8 +53,39 @@ type Cache struct {
 	Type string `env:"TYPE" envDefault:"memory"`
 	// 0.75 — рабочая точка, выбранная в семестре 1 по результатам sweep'а порога.
 	Threshold float32 `env:"THRESHOLD" envDefault:"0.75"`
-	// MaxEntries — предел записей in-memory хранилища (вытеснение FIFO). На Qdrant пока не действует.
+	// MaxEntries — предел числа записей; при переполнении работает EvictionPolicy. 0 — без предела.
 	MaxEntries int `env:"MAX_ENTRIES" envDefault:"1000"`
+
+	// EvictionPolicy — fifo, lru, ttl или hybrid. hybrid выбран по результатам симуляции
+	// (docs/eviction): на малых ёмкостях он выигрывает у остальных, а TTL ограничивает возраст ответа.
+	EvictionPolicy string `env:"EVICTION_POLICY" envDefault:"hybrid"`
+	// TTLSeconds — срок жизни записи для ttl и hybrid.
+	TTLSeconds int `env:"TTL_SECONDS" envDefault:"3600"`
+	// CleanupIntervalSecs — как часто фоновая очистка удаляет истёкшие записи.
+	CleanupIntervalSecs int `env:"CLEANUP_INTERVAL_SECS" envDefault:"60"`
+	// Веса оценки hybrid: возраст записи, простой с последнего обращения, редкость обращений.
+	// Значения по умолчанию подобраны симуляцией (cmd/evictsim).
+	TTLWeight float64 `env:"TTL_WEIGHT" envDefault:"0.25"`
+	LRUWeight float64 `env:"LRU_WEIGHT" envDefault:"0.25"`
+	LFUWeight float64 `env:"LFU_WEIGHT" envDefault:"0.5"`
+}
+
+// Eviction — параметры политики вытеснения. TTL задаётся только политикам, которые его
+// используют (ttl и hybrid): для fifo и lru записи не истекают.
+func (c Cache) Eviction() eviction.Config {
+	cfg := eviction.Config{
+		Policy:  c.EvictionPolicy,
+		Weights: eviction.Weights{TTL: c.TTLWeight, LRU: c.LRUWeight, LFU: c.LFUWeight},
+	}
+	if c.EvictionPolicy == eviction.TTL || c.EvictionPolicy == eviction.Hybrid {
+		cfg.TTL = time.Duration(c.TTLSeconds) * time.Second
+	}
+	return cfg
+}
+
+// CleanupInterval — период фоновой очистки истёкших записей.
+func (c Cache) CleanupInterval() time.Duration {
+	return time.Duration(c.CleanupIntervalSecs) * time.Second
 }
 
 // Qdrant — подключение к Qdrant. Go-клиент работает по gRPC, поэтому порт по умолчанию 6334, а не 6333 (REST).
@@ -103,6 +136,17 @@ func (c Config) Validate() error {
 
 	if c.Embedding.Dim <= 0 {
 		errs = append(errs, fmt.Errorf("EMBEDDING_DIM must be positive, got %d", c.Embedding.Dim))
+	}
+
+	if c.Cache.MaxEntries < 0 {
+		errs = append(errs, fmt.Errorf("CACHE_MAX_ENTRIES must not be negative, got %d", c.Cache.MaxEntries))
+	}
+	ev := c.Cache.Eviction()
+	if err := ev.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("CACHE_EVICTION_POLICY / CACHE_TTL_SECONDS / weights: %w", err))
+	}
+	if ev.TTL > 0 && (ev.Policy == eviction.TTL || ev.Policy == eviction.Hybrid) && c.Cache.CleanupIntervalSecs <= 0 {
+		errs = append(errs, fmt.Errorf("CACHE_CLEANUP_INTERVAL_SECS must be positive, got %d", c.Cache.CleanupIntervalSecs))
 	}
 
 	return errors.Join(errs...)
