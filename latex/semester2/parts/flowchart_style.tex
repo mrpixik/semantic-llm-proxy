@@ -1,0 +1,34 @@
+% Стили блок-схем (символы ГОСТ 19.701-90) для инженерной части второго семестра.
+% Нужны: \usepackage{tikz} и \usetikzlibrary{positioning,arrows.meta,shapes.geometric,calc}
+% — те же библиотеки, что в преамбуле отчёта первого семестра.
+\tikzset{
+    fc/.style={node distance=0.55cm and 0.9cm, font=\footnotesize},
+    % Пуск-останов
+    term/.style={draw, rectangle, rounded corners=3.2mm, minimum width=2.6cm, minimum height=6.4mm,
+        align=center, inner sep=2pt},
+    % Процесс
+    proc/.style={draw, rectangle, minimum width=3.6cm, minimum height=7mm, align=center,
+        inner xsep=4pt, inner ysep=2pt},
+    % Предопределённый процесс (вызов подпрограммы или компонента)
+    pred/.style={proc, inner xsep=9pt, path picture={
+        \draw ([xshift=1.6mm]path picture bounding box.north west) -- ([xshift=1.6mm]path picture bounding box.south west);
+        \draw ([xshift=-1.6mm]path picture bounding box.north east) -- ([xshift=-1.6mm]path picture bounding box.south east);
+    }},
+    % Решение
+    dec/.style={draw, diamond, aspect=2.4, align=center, inner sep=1pt, minimum width=3.2cm},
+    % Данные (ввод-вывод)
+    io/.style={draw, trapezium, trapezium left angle=72, trapezium right angle=108,
+        trapezium stretches body, minimum width=3.4cm, minimum height=7mm, align=center, inner sep=2pt},
+    % Внешний сервис (не входит в прокси)
+    ext/.style={draw, rectangle, dashed, minimum width=2.8cm, minimum height=7mm, align=center,
+        font=\footnotesize\itshape, inner sep=2pt},
+    % Компонент на схеме архитектуры
+    comp/.style={draw, rectangle, rounded corners=2pt, minimum width=3.2cm, minimum height=8mm,
+        align=center, font=\footnotesize, inner sep=3pt},
+    % Канал (очередь) Go
+    chan/.style={draw, rectangle, minimum width=2.6cm, minimum height=5mm, align=center,
+        font=\scriptsize, fill=black!5},
+    arr/.style={-{Stealth[length=2mm]}},
+    darr/.style={-{Stealth[length=2mm]}, dashed},
+    lbl/.style={font=\scriptsize, inner sep=1.5pt},
+}

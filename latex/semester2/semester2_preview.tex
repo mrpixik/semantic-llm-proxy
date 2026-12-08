@@ -1,0 +1,41 @@
+% Предпросмотр готовых разделов второго семестра: теоретическая часть (пункты 2.1 и 2.2)
+% и проектирование параллельной обработки (пункт 3.2). Ссылки между разделами разрешаются.
+% Самодостаточен: преамбула повторяет основные пакеты отчёта первого семестра.
+% Собирается pdfLaTeX (в Overleaf — компилятор pdfLaTeX).
+\documentclass[a4paper,12pt]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T2A]{fontenc}
+\usepackage[english,russian]{babel}
+\usepackage[left=2.5cm,right=2.5cm,top=2cm,bottom=2cm]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{cite}
+\usepackage{indentfirst}
+\usepackage{cmap}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric,calc}
+\usepackage{hyperref}
+
+\input{parts/flowchart_style}
+
+\sloppy
+\renewcommand{\baselinestretch}{1.5}
+
+\begin{document}
+
+\setcounter{section}{1} % чтобы раздел получил номер 2
+\section{Теоретическая часть}
+\input{parts/2_theory}
+
+\section{Инженерная часть}
+\setcounter{subsection}{1} % пункт 3.1 (интеграция с Qdrant) ещё не написан
+\input{parts/3_2_concurrency}
+
+\begin{thebibliography}{99}
+\input{parts/bib_theory}
+\end{thebibliography}
+
+\end{document}

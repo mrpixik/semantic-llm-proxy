@@ -1,0 +1,360 @@
+% Пункт 3.2 задания: проектирование параллельной обработки (блок-схемы алгоритмов).
+% Стили схем — parts/flowchart_style.tex. Обозначения теоретической части: T_E, T_S, T_LLM, tau, kappa(q).
+
+\subsection{Проектирование параллельной обработки}
+\label{sec:s3-concurrency}
+
+Пункт задания требует спроектировать три механизма: пул горутин для поиска в Qdrant, объединение запросов эмбеддингов через буферизованный канал и обёртку single-flight на основе пакета \texttt{golang.org/x/sync/singleflight}~\cite{gosingleflight}. Кроме них в этом разделе спроектированы второй, семантический, уровень защиты от лавины промахов, фоновое обновление статистики обращений в Qdrant, ограничение числа соединений, корректное завершение под нагрузкой и метрики конкурентности.
+
+\subsubsection{Исходная схема и её узкие места}
+
+HTTP-сервер \texttt{net/http} обслуживает каждое соединение в отдельной горутине, поэтому запросы и раньше обрабатывались параллельно. Но внутри горутины запроса вся цепочка выполнялась последовательно: эмбеддинг, поиск в кэше, при промахе обращение к LLM и запись в кэш. Горутины разных запросов никак не взаимодействовали. Отсюда пять узких мест.
+
+\begin{enumerate}
+    \item \textbf{Лавина промахов.} Одновременные запросы одного намерения на пустой кэш обращаются к LLM каждый (раздел~\ref{sec:s2-stampede}). Ollama генерирует ответы последовательно ($m = 1$, $S \approx 1{,}56$~с), поэтому задержка растёт линейно по~$N$.
+    \item \textbf{Эмбеддинг каждого запроса~--- отдельный HTTP-запрос к модели.} Время обработки пакета из $k$ текстов хорошо описывается моделью $S_b(k) = a + bk$. Здесь $a$~--- накладные расходы на запрос (передача по HTTP, разбор, постановка в очередь модели), $b$~--- вычисление одного текста. По замеру на 64~текстах (64~одиночных запроса подряд~--- 582--589~мс, один пакет из 64~текстов~--- 377--381~мс) $a \approx 3{,}2$~мс и $b \approx 5{,}9$~мс. Векторы пакета совпадают с векторами одиночных запросов: косинус равен~1,0.
+    \item \textbf{Неограниченное число одновременных поисков.} При всплеске нагрузки все горутины запросов обращаются к Qdrant одновременно. Длина очереди при этом нигде не видна.
+    \item \textbf{Лишний запрос на пути попадания.} После каждого попадания хранилище Qdrant синхронно записывало в payload время обращения и счётчик. Это ещё один запрос к базе до ответа клиенту.
+    \item \textbf{Завершение прерывало запросы.} Контексты запросов наследовались от контекста сигнала остановки. Поэтому SIGTERM сразу отменял обращения к LLM, которые ещё выполнялись, и клиенты получали ошибку вместо ответа.
+\end{enumerate}
+
+\subsubsection{Архитектура параллельной обработки}
+
+Каждый механизм реализован как декоратор интерфейса, через который сервис обращается к своей зависимости (рис.~\ref{fig:s3-arch}). Пул эмбеддингов реализует тот же интерфейс \texttt{EmbeddingProvider}, что и клиент модели. Воркеры поиска реализуют \texttt{CacheStore}, обёртка single-flight~--- интерфейс сервиса. Поэтому код самого сервиса почти не изменился: каждый механизм подключается при сборке приложения и отключается переменной окружения (табл.~\ref{tab:s3-params}). Так вклад каждого механизма можно измерить отдельно.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[fc]
+\node[ext]  (client) at (0, 0)     {Клиенты};
+\node[comp] (srv)    at (0, -1.25) {\texttt{net/http} + \texttt{LimitListener}\\горутина на соединение};
+\node[comp] (mw)     at (0, -2.55) {\texttt{WithInFlight}\\запросы в работе, пик};
+\node[comp] (sf)     at (0, -3.85) {\texttt{SingleflightService}\\ключ $\kappa(q)$, \texttt{group.Do}};
+\node[comp] (core)   at (0, -5.15) {\texttt{proxyService.Complete}};
+\node[comp] (sem)    at (0, -6.75) {\texttt{semanticGroup}\\реестр промахов};
+\node[ext]  (llm)    at (0, -8.25) {Ollama\\llama3.2};
+
+\node[chan] (echan) at (-5, -5.15) {канал заданий};
+\node[comp] (ework) at (-5, -6.45) {воркеры пула $\times 2$\\пакет до 32 текстов};
+\node[ext]  (emb)   at (-5, -7.95) {Ollama\\nomic-embed-text};
+
+\node[chan] (cchan) at (5, -5.15)  {канал заданий};
+\node[comp] (cwork) at (5, -6.45)  {воркеры поиска $\times 8$};
+\node[comp] (store) at (5, -7.75)  {\texttt{CacheStore}\\in-memory или Qdrant};
+\node[comp] (touch) at (5, -9.05)  {touch-воркер\\\texttt{UpdateBatch}};
+\node[ext]  (qdr)   at (5, -10.35) {Qdrant};
+
+\draw[arr] (client) -- (srv);
+\draw[arr] (srv) -- (mw);
+\draw[arr] (mw) -- (sf);
+\draw[arr] (sf) -- node[lbl, right] {ведущий} (core);
+\draw[arr] (core) -- node[lbl, above] {\texttt{Embed}} (echan);
+\draw[arr] (echan) -- (ework);
+\draw[arr] (ework) -- node[lbl, right] {\texttt{input[]}} (emb);
+\draw[arr] (core) -- node[lbl, above] {\texttt{Lookup}} (cchan);
+\draw[arr] (cchan) -- (cwork);
+\draw[arr] (cwork) -- (store);
+\draw[arr] (core) -- node[lbl, right] {промах} (sem);
+\draw[arr] (sem) -- node[lbl, right] {ведущий} (llm);
+\draw[darr] (sem.east) -- node[lbl, above, pos=0.6] {\texttt{Store}} (store.west);
+\draw[arr] (store) -- node[lbl, right] {попадание} (touch);
+\draw[arr] (touch) -- (qdr);
+\draw[arr] (store.east) -- ++(0.45, 0) |- (qdr.east);
+\end{tikzpicture}
+\caption{Параллельная обработка запроса: декораторы сервиса и его зависимостей}
+\label{fig:s3-arch}
+\end{figure}
+
+Запрос проходит по схеме сверху вниз. Ограничитель соединений и middleware учёта работают в горутине соединения. Обёртка single-flight пропускает к сервису только ведущего: остальные запросы с тем же ключом ждут его результата. Сервис ставит эмбеддинг в очередь пула, поиск~--- в очередь воркеров. При промахе запрос проходит через реестр семантического уровня и только затем обращается к LLM. Запись в кэш идёт напрямую, минуя очередь: она случается только после обращения к LLM, то есть в сотни раз реже поиска.
+
+\begin{table}[H]
+\centering
+\caption{Параметры параллельной обработки}
+\label{tab:s3-params}
+\small
+\begin{tabular}{lcl}
+\toprule
+Переменная окружения & По умолчанию & Назначение \\
+\midrule
+\texttt{HTTP\_MAX\_CONNECTIONS} & 1000 & предел одновременных соединений \\
+\texttt{HTTP\_SHUTDOWN\_TIMEOUT} & 60~с & ожидание запросов при остановке \\
+\texttt{CONCURRENCY\_SINGLEFLIGHT} & true & объединение одинаковых запросов \\
+\texttt{CONCURRENCY\_SEMANTIC\_FLIGHT} & true & объединение близких промахов \\
+\texttt{CONCURRENCY\_EMBED\_WORKERS} & 2 & воркеры пула эмбеддингов; 0~--- без пула \\
+\texttt{CONCURRENCY\_EMBED\_BATCH\_SIZE} & 32 & предел текстов в пакете \\
+\texttt{CONCURRENCY\_EMBED\_BATCH\_WAIT} & 0 & ожидание заполнения пакета \\
+\texttt{CONCURRENCY\_EMBED\_QUEUE} & 1024 & ёмкость канала пула \\
+\texttt{CONCURRENCY\_LOOKUP\_WORKERS} & 8 & воркеры поиска; 0~--- без воркеров \\
+\texttt{CONCURRENCY\_LOOKUP\_QUEUE} & 1024 & ёмкость канала воркеров \\
+\texttt{QDRANT\_TOUCH\_QUEUE} & 1024 & очередь обновлений статистики; 0~--- синхронно \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{Защита от лавины промахов: обёртка single-flight}
+
+Обёртка \texttt{SingleflightService} реализует первый уровень защиты из раздела~\ref{sec:s2-stampede} (рис.~\ref{fig:s3-sf}). Её ключ~--- хеш SHA-256 от имени модели и текста последнего user-сообщения после нормализации пробелов, $\kappa(q)$ из~\eqref{eq:s2-key-sf}. Кэш тоже сопоставляет запросы только по последнему user-сообщению. Поэтому объединение не меняет ответа, который получит клиент: оно лишь избавляет от повторного вычисления.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[fc]
+\node[term] (s)    {Начало: \texttt{Complete(ctx, req)}};
+\node[dec, below=of s]  (d1) {Не стриминг и есть\\user-сообщение?};
+\node[proc, below=of d1] (key) {$\kappa \leftarrow \mathrm{SHA256}(\mathrm{model} \,\|\, 0 \,\|\, \mathrm{normalize}(q))$};
+\node[pred, below=of key] (do) {Горутина участника:\\\texttt{group.Do}$(\kappa, f)$};
+\node[dec, below=of do] (d2) {Результат пришёл\\раньше отмены \texttt{ctx}?};
+\node[dec, below=of d2] (d3) {$f$ выполнена\\этим вызовом?};
+\node[proc, below=of d3] (copy) {Копия ответа, \texttt{Shared = true};\\учесть как попадание, если ведущий\\нашёл ответ в кэше, иначе как общий};
+\node[term, below=of copy] (e) {Конец};
+
+\node[pred, right=1.1cm of d1] (direct) {Вызвать сервис\\напрямую};
+\node[proc, right=1.1cm of d2] (cancel) {Вернуть \texttt{ctx.Err()};\\вычисление продолжается\\для остальных};
+\node[proc, right=1.1cm of d3] (own) {Вернуть результат\\своей функции};
+\node[proc, left=0.8cm of do, text width=3.6cm] (f) {$f$: $\mathit{ctx}' \leftarrow$ \texttt{WithTimeout}(\texttt{WithoutCancel(ctx)}, $T_f$); \texttt{Complete}$(\mathit{ctx}', \mathit{req})$};
+
+\coordinate (rail) at ($(cancel.east) + (0.45, 0)$);
+\draw[arr] (s) -- (d1);
+\draw[arr] (d1) -- node[lbl, right] {да} (key);
+\draw[arr] (key) -- (do);
+\draw[arr] (do) -- (d2);
+\draw[arr] (d2) -- node[lbl, right] {да} (d3);
+\draw[arr] (d3) -- node[lbl, right] {нет} (copy);
+\draw[arr] (copy) -- (e);
+\draw[arr] (d1) -- node[lbl, above] {нет} (direct);
+\draw[arr] (d2) -- node[lbl, above] {нет} (cancel);
+\draw[arr] (d3) -- node[lbl, above] {да} (own);
+\draw[arr] (direct.east) -- (direct.east -| rail) |- (e.east);
+\draw (cancel.east) -- (rail);
+\draw (own.east) -- (own.east -| rail);
+\draw[darr] (do) -- node[lbl, above] {ведущий} (f);
+\end{tikzpicture}
+\caption{Алгоритм обёртки single-flight}
+\label{fig:s3-sf}
+\end{figure}
+
+Решения, обеспечивающие требования корректности из раздела~\ref{sec:s2-stampede}:
+\begin{itemize}
+    \item \textbf{Ведущий определяется токеном.} Поле \texttt{Shared} пакета \texttt{singleflight} истинно у всех участников объединённого вызова, включая ведущего. Поэтому каждый участник передаёт в группу функцию с собственным токеном~--- указателем на новый байт. Функция возвращает свой токен вместе с результатом, и участник сравнивает его со своим.
+    \item \textbf{Общее вычисление отвязано от запроса ведущего.} Функция $f$ выполняется в контексте \texttt{WithoutCancel(ctx)} с таймаутом $T_f = T_E + T_{\mathrm{LLM}} + 3T_Q$. Здесь $T_Q$~--- таймаут операции с Qdrant, а три операции~--- поиск, повторный поиск и запись. Если клиент ведущего отключится, ведомые всё равно получат ответ, а ответ попадёт в кэш.
+    \item \textbf{Брошенные вычисления учитываются.} Каждый участник ждёт результата в отдельной горутине, учтённой в \texttt{sync.WaitGroup}. Ушедший клиент возвращается сразу, но его горутина дожидается конца вычисления. При остановке сервер дожидается и таких вычислений.
+    \item \textbf{Ошибка не запоминается.} Ошибку вычисления получают все его участники, а ключ освобождается. Следующий запрос с тем же ключом начинает новое вычисление.
+    \item \textbf{Ведомый получает копию.} Ответ копируется, поэтому изменения у одного получателя не видны другим.
+\end{itemize}
+
+\paragraph{Учёт в метриках.} Каждый успешно обслуженный запрос попадает ровно в одну из трёх групп: \textit{hit} (ответ из кэша), \textit{miss} (запрос сам обратился к LLM) или \textit{shared} (ответ получен от параллельного запроса, который обратился к LLM). Ведущего учитывает сам сервис. Ведомого учитывает обёртка: если ведущий нашёл ответ в кэше, ведомый тоже считается попаданием, иначе~--- общим ответом. Тогда $\mathrm{requests} = \mathrm{hits} + \mathrm{misses} + \mathrm{shared}$, а число обращений к LLM равно $\mathrm{misses}$.
+
+\subsubsection{Семантический уровень защиты}
+
+Ключ $\kappa(q)$ объединяет только буквально совпадающие запросы. Перефразировки одного вопроса получают разные ключи и при одновременном поступлении на пустой кэш снова образуют лавину. Второй уровень (рис.~\ref{fig:s3-sem}) работает внутри сервиса, после построения эмбеддинга и промаха в кэше. Реестр хранит выполняющиеся обращения к LLM вместе с эмбеддингами их запросов. Запрос с промахом ищет в реестре ближайшее вычисление со сходством не ниже порога кэша~$\tau$. Если оно нашлось, запрос ждёт его результата, как если бы ответ уже лежал в кэше. Поиск в реестре стоит $O(Fd)$, где $F$~--- число выполняющихся обращений к LLM. При $F = 100$ и $d = 768$ это десятки микросекунд под мьютексом.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[fc]
+\node[term] (s) {Начало: промах, эмбеддинг $\mathbf{v}$};
+\node[proc, below=of s] (find) {Под мьютексом реестра: $c^{\ast} \leftarrow \arg\max_{c} \cos(\mathbf{v}, \mathbf{v}_c)$\\среди вычислений с $\cos(\mathbf{v}, \mathbf{v}_c) \geq \tau$};
+\node[dec, below=of find] (d1) {$c^{\ast}$ найдено?};
+\node[proc, below=of d1] (reg) {Зарегистрировать $c = (\mathbf{v}, \mathit{done})$;\\освободить мьютекс};
+\node[pred, below=of reg] (re) {Повторный поиск в кэше\\(контекст отвязан, таймаут $T_f$)};
+\node[dec, below=of re] (d2) {Попадание?};
+\node[pred, below=of d2] (llm) {Обращение к LLM};
+\node[pred, below=of llm] (st) {Запись в кэш};
+\node[proc, below=of st] (rm) {Удалить $c$ из реестра;\\закрыть $c.\mathit{done}$};
+\node[term, below=of rm] (e) {Конец: вернуть результат};
+
+\node[proc, right=1.1cm of d1] (wait) {Освободить мьютекс;\\ждать $c^{\ast}.\mathit{done}$\\или отмены \texttt{ctx}};
+\node[proc, below=of wait] (cp) {Копия ответа:\\\texttt{Shared = true},\\сходство $\cos(\mathbf{v}, \mathbf{v}_{c^{\ast}})$};
+
+\coordinate (rail) at ($(cp.east) + (0.45, 0)$);
+\draw[arr] (s) -- (find);
+\draw[arr] (find) -- (d1);
+\draw[arr] (d1) -- node[lbl, right] {нет} (reg);
+\draw[arr] (reg) -- (re);
+\draw[arr] (re) -- (d2);
+\draw[arr] (d2) -- node[lbl, right] {нет} (llm);
+\draw[arr] (llm) -- (st);
+\draw[arr] (st) -- (rm);
+\draw[arr] (rm) -- (e);
+\draw[arr] (d1) -- node[lbl, above] {да} (wait);
+\draw[arr] (wait) -- (cp);
+\draw[arr] (cp.east) -- (rail) |- (e.east);
+\draw[arr] (d2.west) -- node[lbl, above, pos=0.3] {да} ++(-1.4, 0) |- (rm.west);
+\end{tikzpicture}
+\caption{Алгоритм семантического уровня защиты от лавины промахов}
+\label{fig:s3-sem}
+\end{figure}
+
+Порядок шагов ведущего выбран так, чтобы при любом чередовании запросов обращение к LLM было единственным.
+
+\paragraph{Утверждение.} Пусть запросы намерения попарно близки ($\cos \geq \tau$), обращение к LLM завершается успешно, а сохранённая запись не вытесняется до конца серии запросов. Тогда при любом порядке выполнения LLM вызывается для этого намерения ровно один раз.
+
+\paragraph{Обоснование.} Проверка реестра и регистрация в нём выполняются атомарно, под одним мьютексом. Поэтому среди запросов намерения, одновременно находящихся в реестре, ведущий только один: каждый следующий находит его и присоединяется. Рассмотрим запрос $B$, который не нашёл запись при первом поиске. Если ведущий $A$ ещё в реестре, $B$ присоединяется к нему. Если $A$ уже удалён, то $A$ к этому моменту сохранил запись, потому что удаление выполняется после записи. Тогда $B$ становится ведущим, и его повторный поиск, начатый после регистрации, находит запись $A$. Без повторного поиска такой запрос, промахнувшийся до записи $A$ и дошедший до реестра после удаления $A$, обратился бы к LLM повторно.
+
+Повторный поиск стоит одного дополнительного поиска на каждое настоящее обращение к LLM, то есть менее 1\% от $T_{\mathrm{LLM}}$.
+
+Объединение по близости обладает тем же риском ложного совпадения, что и сам кэш. Ведомый получает тот же ответ, что получил бы мгновением позже из кэша. Поэтому порог~$\tau$ для обоих механизмов общий.
+
+\subsubsection{Пул эмбеддингов}
+
+Пул \texttt{EmbeddingPool} объединяет одновременные запросы эмбеддингов в пакеты (request pooling, рис.~\ref{fig:s3-pool}). Горутина запроса кладёт задание в буферизованный канал и ждёт ответа на собственном канале с буфером~1, поэтому воркер никогда не блокируется на отправке результата. Каждый из $W$ воркеров берёт первое задание из очереди и добирает к нему следующие. Затем он отправляет пакет одним запросом к модели, где поле \texttt{input}~--- массив текстов, и раздаёт векторы по полю \texttt{index} ответа.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[fc]
+\node[term] (s) {Начало: воркер пула};
+\node[io, below=of s] (take) {Первое задание $\leftarrow$ канал (ожидание)};
+\node[dec, below=of take] (d1) {$\mathit{MaxWait} = 0$?};
+\node[proc, below=0.55cm of d1, xshift=-2.4cm] (opp) {Добрать задания, уже\\стоящие в очереди,\\пока $|B| < \mathit{MaxBatch}$};
+\node[proc, below=0.55cm of d1, xshift=2.4cm] (tim) {Добирать задания,\\пока $|B| < \mathit{MaxBatch}$\\и не истёк $\mathit{MaxWait}$};
+\coordinate (branches) at (opp.south -| d1);
+\node[proc, minimum width=6.4cm, below=0.55cm of branches] (flt) {Исключить задания отменённых запросов};
+\node[dec, below=of flt] (d2) {$B$ пуст?};
+\node[pred, below=of d2] (send) {\texttt{EmbedBatch}$(B)$: один запрос, свой контекст};
+\node[dec, below=of send] (d3) {Модель отклонила\\пакет и $|B| > 1$?};
+\node[pred, right=1.0cm of d3] (one) {Повторить\\по одному тексту};
+\node[io, below=of d3] (dist) {Векторы или ошибка $\rightarrow$ каналы заданий};
+
+\coordinate (back) at ($(opp.west) + (-0.5, 0)$);
+\draw[arr] (s) -- (take);
+\draw[arr] (take) -- (d1);
+\draw[arr] (d1.west) -| node[lbl, above, pos=0.2] {да} (opp.north);
+\draw[arr] (d1.east) -| node[lbl, above, pos=0.2] {нет} (tim.north);
+\draw[arr] (opp.south) -- (opp.south |- flt.north);
+\draw[arr] (tim.south) -- (tim.south |- flt.north);
+\draw[arr] (flt) -- (d2);
+\draw[arr] (d2) -- node[lbl, right] {нет} (send);
+\draw[arr] (send) -- (d3);
+\draw[arr] (d3) -- node[lbl, right] {нет} (dist);
+\draw[arr] (d3) -- node[lbl, above] {да} (one);
+\draw[arr] (one) |- (dist.east);
+\draw[arr] (d2.west) -- node[lbl, above, pos=0.5] {да} (d2.west -| back) -- (back |- take.west) -- (take.west);
+\draw (dist.west) -- (dist.west -| back) -- (back |- d2.west);
+\end{tikzpicture}
+\caption{Алгоритм воркера пула эмбеддингов}
+\label{fig:s3-pool}
+\end{figure}
+
+\paragraph{Пакет без ожидания.} При $\mathit{MaxWait} = 0$ (по умолчанию) воркер берёт только задания, уже стоящие в очереди. Одиночный запрос уходит сразу и не получает добавочной задержки. Под нагрузкой задания копятся, пока воркеры заняты предыдущими пакетами, и пакет сам укрупняется. Пусть запросы поступают с интенсивностью $\lambda$, а модель обрабатывает пакеты по одному. За время обработки пакета из $k_n$ текстов поступает $\lambda S_b(k_n)$ новых, поэтому размер пакета стремится к неподвижной точке
+\begin{equation}
+k^{\ast} = \lambda (a + b k^{\ast}) \quad\Rightarrow\quad k^{\ast} = \frac{\lambda a}{1 - \lambda b}, \qquad \lambda b < 1.
+\label{eq:s3-batch}
+\end{equation}
+Пропускная способность модели при пакетах размера $k$ равна $k / (a + bk)$ и с ростом пакета стремится к $1/b \approx 170$~текстов/с. Для одиночных запросов подряд она равна $1/(a + b) \approx 110$~текстов/с, так что предел выигрыша от пакетов $(a + b)/b \approx 1{,}5$.
+
+Но к прокси запросы приходят параллельно, а не подряд. Тогда накладные расходы одного запроса перекрываются вычислением другого: 64~параллельных одиночных запроса обрабатываются за 367--394~мс, так же быстро, как один пакет. Поэтому пул не должен заметно повышать пропускную способность. Его назначение другое: ограничить число одновременных запросов к модели, сократить число HTTP-запросов к ней и сделать очередь видимой в метриках. Пропускную способность на пути попадания повышает только уменьшение числа вычислений эмбеддингов, то есть single-flight.
+
+Режим $\mathit{MaxWait} > 0$ заполняет пакеты быстрее, но добавляет до $\mathit{MaxWait}$ к задержке каждого запроса.
+
+\paragraph{Изоляция ошибок.} Пакет общий для нескольких запросов, поэтому он отправляется в собственном контексте с таймаутом эмбеддинга. Отмена одного запроса не срывает эмбеддинги остальных, а задания ушедших клиентов исключаются из пакета до отправки. Если модель отклонила пакет как некорректный, воркер повторяет его по одному тексту. Ошибку тогда получает только запрос с проблемным текстом, а его соседи по пакету получают свои векторы.
+
+\paragraph{Остановка.} Постановка задания и закрытие пула упорядочены мьютексом. Задание, принятое в очередь, попадает в неё до закрытия, и воркеры обработают его при остановке.
+
+\subsubsection{Воркеры поиска в кэше и фоновое обновление статистики}
+
+Пул \texttt{CacheWorkers} выполняет поиск в кэше в $L$ горутинах-воркерах (рис.~\ref{fig:s3-workers}). Одновременно к хранилищу обращается не больше $L$ поисков. При всплеске запросы ждут в очереди прокси, а не создают нагрузку на Qdrant, и длина очереди видна в метрике \texttt{pending\_cache\_lookups}. Если клиент ушёл, пока его задание стояло в очереди, поиск не выполняется.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[fc]
+\node[term] (cs) at (0, 0) {Начало: \texttt{Lookup}$(\mathbf{v}, \tau)$};
+\node[proc, below=of cs] (c1) {$\mathit{pending} \leftarrow \mathit{pending} + 1$};
+\node[io, below=of c1] (c2) {Задание $\rightarrow$ канал\\(ждать места)};
+\node[dec, below=1.0cm of c2] (c3) {Ответ раньше\\отмены \texttt{ctx}?};
+\node[proc, minimum width=2.6cm, below=0.55cm of c3, xshift=-1.7cm] (c4) {Вернуть\\результат};
+\node[proc, minimum width=2.6cm, below=0.55cm of c3, xshift=1.7cm] (c5) {Вернуть\\\texttt{ctx.Err()}};
+\coordinate (cbranches) at (c4.south -| c3);
+\node[term, below=0.55cm of cbranches] (ce) {Конец};
+
+\node[term] (ws) at (7.2, 0) {Начало: воркер};
+\node[io, below=of ws] (w1) {Задание $\leftarrow$ канал};
+\node[proc, below=of w1] (w2) {$\mathit{pending} \leftarrow \mathit{pending} - 1$};
+\node[dec, below=of w2] (w3) {Запрос\\отменён?};
+\node[pred, below=of w3] (w4) {\texttt{CacheStore.Lookup}};
+\node[io, below=of w4] (w5) {Ответ $\rightarrow$ канал задания};
+
+\draw[arr] (cs) -- (c1);
+\draw[arr] (c1) -- (c2);
+\draw[arr] (c2) -- (c3);
+\draw[arr] (c3.west) -| node[lbl, above, pos=0.2] {да} (c4.north);
+\draw[arr] (c3.east) -| node[lbl, above, pos=0.2] {нет} (c5.north);
+\draw[arr] (c4.south) |- (ce.west);
+\draw[arr] (c5.south) |- (ce.east);
+\draw[arr] (ws) -- (w1);
+\draw[arr] (w1) -- (w2);
+\draw[arr] (w2) -- (w3);
+\draw[arr] (w3) -- node[lbl, right] {нет} (w4);
+\draw[arr] (w4) -- (w5);
+\coordinate (wrail) at ($(w4.east) + (0.5, 0)$);
+\draw[arr] (w5.east) -- (w5.east -| wrail) -- (wrail |- w1.east) -- (w1.east);
+\draw (w3.east) -- node[lbl, above] {да} (w3.east -| wrail);
+\draw[darr] (c2.east) -- node[lbl, above, sloped] {канал} (w1.west);
+\draw[darr] (w5.west) -- ++(-0.6, 0) |- node[lbl, above, pos=0.75] {ответ} (c3.east);
+\end{tikzpicture}
+\caption{Поиск через воркеров: горутина запроса (слева) и воркер (справа)}
+\label{fig:s3-workers}
+\end{figure}
+
+\paragraph{Фоновое обновление статистики обращений.} При попадании хранилище Qdrant должно записать в payload время обращения, счётчик попаданий и ключ вытеснения~\eqref{eq:s2-key}. Теперь попадание только кладёт обновление в буферизованный канал, а записывает его отдельный воркер. Он забирает всё, что накопилось в очереди, объединяет обновления одной записи и отправляет их одним пакетным запросом \texttt{UpdateBatch} с ожиданием применения. Пусть $\ell$-й из $j$ поисков, попавших в одну запись за проход воркера, прочитал значение счётчика $h^{(\ell)}$ и обратился к записи в момент $a^{(\ell)}$. Тогда после объединения
+\begin{equation}
+h_{\mathrm{new}} = \max_{1 \leq \ell \leq j} h^{(\ell)} + j, \qquad a_{\mathrm{new}} = \max_{1 \leq \ell \leq j} a^{(\ell)}.
+\label{eq:s3-touch}
+\end{equation} Синхронная запись <<прочитать, прибавить, записать>> теряла инкременты одновременных попаданий в одну запись. Объединение~\eqref{eq:s3-touch} учитывает все $j$ попаданий одного прохода, даже если все они прочитали одно и то же старое значение. При переполнении очереди обновление отбрасывается: ответ клиенту важнее точности LRU и LFU. Метод \texttt{Flush} ставит в очередь барьер и ждёт, пока применятся все предшествующие обновления. Он нужен тестам, которые проверяют выбор жертвы сразу после попаданий. При закрытии хранилище применяет накопленные обновления и только затем закрывает соединение.
+
+\subsubsection{Ограничение соединений и корректное завершение}
+
+Число одновременных соединений ограничивает \texttt{netutil.LimitListener}. Пока открыто \texttt{HTTP\_MAX\_CONNECTIONS} соединений, следующие не принимаются и ждут в очереди операционной системы. Так ограничено и число горутин соединений, и память под них. Тайм-аут записи ответа по умолчанию увеличен до 120~с: он отсчитывается от чтения запроса и должен покрывать обращение к LLM. Конфигурация с \texttt{HTTP\_WRITE\_TIMEOUT}, не превышающим \texttt{LLM\_REQUEST\_TIMEOUT}, отклоняется при запуске.
+
+Контексты запросов теперь наследуются от собственного базового контекста сервера, а не от контекста сигнала. Сигнал остановки запускает последовательность на рис.~\ref{fig:s3-shutdown}: запросы в работе дорабатывают, а принудительно они отменяются только по истечении \texttt{HTTP\_SHUTDOWN\_TIMEOUT}.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[fc]
+\node[term] (s) {Сигнал SIGINT или SIGTERM};
+\node[proc, below=of s] (log) {Записать в журнал число запросов в работе};
+\node[pred, below=of log] (sh) {\texttt{srv.Shutdown}: не принимать соединения,\\ждать запросы не дольше \texttt{HTTP\_SHUTDOWN\_TIMEOUT}};
+\node[dec, below=of sh] (d1) {Запросы\\завершились?};
+\node[pred, below=of d1] (wait) {Дождаться вычислений single-flight,\\брошенных клиентами};
+\node[pred, below=of wait] (pools) {Закрыть пул эмбеддингов и воркеры поиска:\\дообработать их очереди};
+\node[pred, below=of pools] (store) {Закрыть хранилище: применить накопленные\\обновления статистики, закрыть соединение};
+\node[term, below=of store] (e) {Выход};
+\node[proc, right=1.0cm of d1] (force) {Записать в журнал оставшиеся;\\отменить базовый контекст;\\\texttt{srv.Close()}};
+
+\draw[arr] (s) -- (log);
+\draw[arr] (log) -- (sh);
+\draw[arr] (sh) -- (d1);
+\draw[arr] (d1) -- node[lbl, right] {да} (wait);
+\draw[arr] (d1) -- node[lbl, above] {нет} (force);
+\draw[arr] (force) |- (wait.east);
+\draw[arr] (wait) -- (pools);
+\draw[arr] (pools) -- (store);
+\draw[arr] (store) -- (e);
+\end{tikzpicture}
+\caption{Алгоритм корректного завершения}
+\label{fig:s3-shutdown}
+\end{figure}
+
+Порядок закрытия следует направлению зависимостей. Сначала останавливается HTTP-сервер: новых запросов больше нет. Затем закрываются механизмы сервиса, которые дообрабатывают свои очереди. Последним закрывается хранилище, которым они пользуются. Все ожидания укладываются в один общий срок \texttt{HTTP\_SHUTDOWN\_TIMEOUT}.
+
+\subsubsection{Метрики конкурентности}
+
+Эндпоинт \texttt{/stats} дополнен объектом \texttt{concurrency} (табл.~\ref{tab:s3-metrics}). Счётчики запросов в работе и пика ведёт middleware \texttt{WithInFlight}, подключённое только к маршрутам \texttt{/v1}: служебные запросы \texttt{/stats} и \texttt{/healthcheck} в них не попадают. Пик обновляется без блокировок, циклом сравнения с обменом (CAS): после увеличения счётчика пик заменяется, только если новое значение больше текущего пика.
+
+\begin{table}[H]
+\centering
+\caption{Метрики конкурентности в \texttt{/stats}}
+\label{tab:s3-metrics}
+\small
+\begin{tabular}{ll}
+\toprule
+Поле & Значение \\
+\midrule
+\texttt{current\_in\_flight\_requests} & запросы к \texttt{/v1}, обрабатываемые сейчас \\
+\texttt{peak\_concurrency} & максимум одновременных запросов за время работы \\
+\texttt{pending\_cache\_lookups} & поиски, ждущие свободного воркера \\
+\texttt{pending\_embeddings} & тексты, ждущие отправки в модель \\
+\texttt{singleflight.exact} & ведомые точного уровня (тот же ключ) \\
+\texttt{singleflight.semantic} & ведомые семантического уровня (близкий эмбеддинг) \\
+\texttt{embedding\_batches} & пакетов отправлено в модель эмбеддингов \\
+\texttt{embedding\_avg\_batch\_size} & средний размер пакета \\
+\texttt{shared}, \texttt{shared\_latency} & общие ответы и их задержка \\
+\bottomrule
+\end{tabular}
+\end{table}
