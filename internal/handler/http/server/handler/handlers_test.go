@@ -1,7 +1,9 @@
 package handler_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -12,6 +14,10 @@ import (
 	"semantic-llm-proxy/internal/domain/dto"
 	"semantic-llm-proxy/internal/handler/http/server/handler"
 )
+
+type fakePinger struct{ err error }
+
+func (f fakePinger) Ping(context.Context) error { return f.err }
 
 func TestPingGetHandler(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/ping", nil)
@@ -27,11 +33,20 @@ func TestPingGetHandler(t *testing.T) {
 	assert.Equal(t, "pong", resp.Message)
 }
 
-func TestHealthcheckHeadHandler(t *testing.T) {
+func TestHealthHandler_CacheAvailable(t *testing.T) {
 	r := httptest.NewRequest(http.MethodHead, "/healthcheck", nil)
 	w := httptest.NewRecorder()
 
-	handler.HealthcheckHeadHandler(w, r)
+	handler.NewHealthHandler(fakePinger{}).Head(w, r)
 
 	assert.Equal(t, http.StatusNoContent, w.Code)
+}
+
+func TestHealthHandler_CacheUnavailable(t *testing.T) {
+	r := httptest.NewRequest(http.MethodHead, "/healthcheck", nil)
+	w := httptest.NewRecorder()
+
+	handler.NewHealthHandler(fakePinger{err: errors.New("qdrant down")}).Head(w, r)
+
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 }

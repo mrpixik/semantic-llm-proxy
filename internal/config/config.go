@@ -1,11 +1,19 @@
 package config
 
 import (
+	"errors"
+	"fmt"
 	"log"
 	"time"
 
 	"github.com/caarlos0/env/v11"
 	"github.com/joho/godotenv"
+)
+
+// Виды хранилища семантического кэша (CACHE_TYPE).
+const (
+	CacheTypeMemory = "memory" // in-memory список из семестра 1
+	CacheTypeQdrant = "qdrant" // векторная БД Qdrant
 )
 
 type Config struct {
@@ -14,6 +22,7 @@ type Config struct {
 	LLM       LLM        `envPrefix:"LLM_"`
 	Embedding Embedding  `envPrefix:"EMBEDDING_"`
 	Cache     Cache      `envPrefix:"CACHE_"`
+	Qdrant    Qdrant     `envPrefix:"QDRANT_"`
 }
 
 type HTTPServer struct {
@@ -38,9 +47,23 @@ type Embedding struct {
 }
 
 type Cache struct {
-	// 0.75 — рабочая точка, выбранная по итогам sweep'а порога в семестре 1 (hit rate 70,8 %).
-	Threshold  float32 `env:"THRESHOLD" envDefault:"0.75"`
-	MaxEntries int     `env:"MAX_ENTRIES" envDefault:"1000"`
+	// Type — хранилище кэша: memory или qdrant.
+	Type string `env:"TYPE" envDefault:"memory"`
+	// 0.75 — рабочая точка, выбранная в семестре 1 по результатам sweep'а порога.
+	Threshold float32 `env:"THRESHOLD" envDefault:"0.75"`
+	// MaxEntries — предел записей in-memory хранилища (вытеснение FIFO). На Qdrant пока не действует.
+	MaxEntries int `env:"MAX_ENTRIES" envDefault:"1000"`
+}
+
+// Qdrant — подключение к Qdrant. Go-клиент работает по gRPC, поэтому порт по умолчанию 6334, а не 6333 (REST).
+type Qdrant struct {
+	// 127.0.0.1, а не localhost: на Windows localhost сначала резолвится в ::1, и gRPC-подключение
+	// через проброс портов Docker Desktop по IPv6 устанавливается десятки секунд.
+	Host       string        `env:"HOST" envDefault:"127.0.0.1"`
+	Port       int           `env:"PORT" envDefault:"6334"`
+	APIKey     string        `env:"API_KEY"`
+	Collection string        `env:"COLLECTION" envDefault:"semantic_cache"`
+	Timeout    time.Duration `env:"TIMEOUT" envDefault:"3s"` // таймаут одной операции с Qdrant
 }
 
 func MustLoad() Config {
@@ -54,5 +77,33 @@ func MustLoad() Config {
 		log.Fatalf("error parsing config: \n%s", err.Error())
 	}
 
+	if err := config.Validate(); err != nil {
+		log.Fatalf("invalid config: %s", err.Error())
+	}
+
 	return config
+}
+
+// Validate проверяет значения, которые env-парсер проверить не может.
+func (c Config) Validate() error {
+	var errs []error
+
+	switch c.Cache.Type {
+	case CacheTypeMemory:
+	case CacheTypeQdrant:
+		if c.Qdrant.Collection == "" {
+			errs = append(errs, errors.New("QDRANT_COLLECTION must not be empty"))
+		}
+		if c.Qdrant.Port <= 0 {
+			errs = append(errs, fmt.Errorf("QDRANT_PORT must be positive, got %d", c.Qdrant.Port))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("CACHE_TYPE must be %q or %q, got %q", CacheTypeMemory, CacheTypeQdrant, c.Cache.Type))
+	}
+
+	if c.Embedding.Dim <= 0 {
+		errs = append(errs, fmt.Errorf("EMBEDDING_DIM must be positive, got %d", c.Embedding.Dim))
+	}
+
+	return errors.Join(errs...)
 }

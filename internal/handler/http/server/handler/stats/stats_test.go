@@ -1,7 +1,9 @@
 package stats_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -19,17 +21,32 @@ type fakeMetrics struct {
 
 func (f *fakeMetrics) Snapshot() observability.Snapshot { return f.snap }
 
+type fakeSizer struct {
+	n   int64
+	err error
+}
+
+func (f fakeSizer) Len(context.Context) (int64, error) { return f.n, f.err }
+
+func get(t *testing.T, h interface {
+	Get(http.ResponseWriter, *http.Request)
+}) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodGet, "/stats", nil)
+	w := httptest.NewRecorder()
+	h.Get(w, r)
+	return w
+}
+
 func TestStatsHandler_Get_ReturnsSnapshotJSON(t *testing.T) {
 	m := &fakeMetrics{snap: observability.Snapshot{
 		Requests: 10, Hits: 7, Misses: 3, HitRate: 0.7,
 		HitLatency:  observability.LatencyStats{Count: 7, P50Ms: 12, P95Ms: 25, P99Ms: 31},
 		MissLatency: observability.LatencyStats{Count: 3, P50Ms: 1500, P95Ms: 2000, P99Ms: 2400},
 	}}
-	h := statshandler.NewStatsHandler(m)
+	h := statshandler.NewStatsHandler(m, nil)
 
-	r := httptest.NewRequest(http.MethodGet, "/stats", nil)
-	w := httptest.NewRecorder()
-	h.Get(w, r)
+	w := get(t, h)
 
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
@@ -42,4 +59,26 @@ func TestStatsHandler_Get_ReturnsSnapshotJSON(t *testing.T) {
 	assert.Equal(t, 12.0, got.HitLatency.P50Ms)
 	assert.Equal(t, 31.0, got.HitLatency.P99Ms)
 	assert.Equal(t, 2400.0, got.MissLatency.P99Ms)
+}
+
+func TestStatsHandler_Get_IncludesCacheSize(t *testing.T) {
+	h := statshandler.NewStatsHandler(&fakeMetrics{}, fakeSizer{n: 42})
+
+	w := get(t, h)
+
+	var got map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
+	assert.Equal(t, 42.0, got["cache_entries"])
+	assert.Contains(t, got, "hit_rate", "metrics must stay at the top level of the JSON")
+}
+
+func TestStatsHandler_Get_OmitsCacheSizeOnError(t *testing.T) {
+	h := statshandler.NewStatsHandler(&fakeMetrics{}, fakeSizer{err: errors.New("qdrant down")})
+
+	w := get(t, h)
+
+	require.Equal(t, http.StatusOK, w.Code, "stats must still be served when the cache is down")
+	var got map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
+	assert.NotContains(t, got, "cache_entries")
 }

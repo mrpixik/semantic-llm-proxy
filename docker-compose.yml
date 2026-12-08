@@ -1,0 +1,16 @@
+# Локальная инфраструктура для разработки.
+#   Запуск:    docker compose up -d
+#   Остановка: docker compose down   (данные остаются в томе qdrant_storage)
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.20.3
+    container_name: semantic-llm-proxy-qdrant
+    restart: unless-stopped
+    ports:
+      - "6333:6333" # REST API и веб-панель: http://localhost:6333/dashboard
+      - "6334:6334" # gRPC, через него работает Go-клиент
+    volumes:
+      - qdrant_storage:/qdrant/storage
+
+volumes:
+  qdrant_storage:

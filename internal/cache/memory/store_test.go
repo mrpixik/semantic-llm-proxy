@@ -10,6 +10,7 @@ import (
 
 	"semantic-llm-proxy/internal/cache/memory"
 	"semantic-llm-proxy/internal/domain/dto"
+	"semantic-llm-proxy/internal/domain/model"
 )
 
 var ctx = context.Background()
@@ -23,6 +24,22 @@ func resp(content string) dto.ChatCompletionResponse {
 	}
 }
 
+func entry(vec []float32, content string) model.CacheEntry {
+	return model.CacheEntry{
+		ID:        "id-" + content,
+		Embedding: vec,
+		Prompt:    "prompt " + content,
+		Response:  resp(content),
+	}
+}
+
+func length(t *testing.T, s *memory.Store) int64 {
+	t.Helper()
+	n, err := s.Len(ctx)
+	require.NoError(t, err)
+	return n
+}
+
 func TestStore_LookupEmptyStore(t *testing.T) {
 	s := memory.NewStore(10)
 	_, hit, err := s.Lookup(ctx, []float32{1, 0, 0}, 0.85)
@@ -33,17 +50,30 @@ func TestStore_LookupEmptyStore(t *testing.T) {
 func TestStore_LookupIdenticalVector_Hit(t *testing.T) {
 	s := memory.NewStore(10)
 	vec := []float32{0.6, 0.8}
-	require.NoError(t, s.Store(ctx, vec, resp("paris")))
+	require.NoError(t, s.Store(ctx, entry(vec, "paris")))
 
-	entry, hit, err := s.Lookup(ctx, vec, 0.85)
+	match, hit, err := s.Lookup(ctx, vec, 0.85)
 	require.NoError(t, err)
 	require.True(t, hit)
-	assert.Equal(t, "paris", entry.Response.Id)
+	assert.Equal(t, "paris", match.Entry.Response.Id)
+}
+
+func TestStore_LookupReturnsSimilarityAndMetadata(t *testing.T) {
+	s := memory.NewStore(10)
+	require.NoError(t, s.Store(ctx, entry([]float32{1, 0}, "a")))
+
+	// cos([1,0], [1,1]) = 1/√2 ≈ 0.7071
+	match, hit, err := s.Lookup(ctx, []float32{1, 1}, 0.7)
+	require.NoError(t, err)
+	require.True(t, hit)
+	assert.InDelta(t, 0.7071, match.Similarity, 1e-4)
+	assert.Equal(t, "id-a", match.Entry.ID)
+	assert.Equal(t, "prompt a", match.Entry.Prompt)
 }
 
 func TestStore_LookupBelowThreshold_Miss(t *testing.T) {
 	s := memory.NewStore(10)
-	require.NoError(t, s.Store(ctx, []float32{1, 0}, resp("a")))
+	require.NoError(t, s.Store(ctx, entry([]float32{1, 0}, "a")))
 
 	// Orthogonal vector → similarity = 0, below any positive threshold
 	_, hit, err := s.Lookup(ctx, []float32{0, 1}, 0.85)
@@ -55,15 +85,15 @@ func TestStore_LookupReturnsBestMatch(t *testing.T) {
 	s := memory.NewStore(10)
 
 	// entry A: close to query
-	require.NoError(t, s.Store(ctx, []float32{1, 0.1}, resp("A")))
+	require.NoError(t, s.Store(ctx, entry([]float32{1, 0.1}, "A")))
 	// entry B: almost identical to query
-	require.NoError(t, s.Store(ctx, []float32{1, 0.01}, resp("B")))
+	require.NoError(t, s.Store(ctx, entry([]float32{1, 0.01}, "B")))
 
 	// query vector closest to B
-	entry, hit, err := s.Lookup(ctx, []float32{1, 0}, 0.85)
+	match, hit, err := s.Lookup(ctx, []float32{1, 0}, 0.85)
 	require.NoError(t, err)
 	require.True(t, hit)
-	assert.Equal(t, "B", entry.Response.Id)
+	assert.Equal(t, "B", match.Entry.Response.Id)
 }
 
 func TestStore_FIFOEviction(t *testing.T) {
@@ -72,36 +102,36 @@ func TestStore_FIFOEviction(t *testing.T) {
 
 	// Fill to capacity
 	for i := range maxEntries {
-		_ = s.Store(ctx, []float32{float32(i + 1), 0}, resp("entry"))
+		_ = s.Store(ctx, entry([]float32{float32(i + 1), 0}, "entry"))
 	}
-	assert.Equal(t, maxEntries, s.Len())
+	assert.Equal(t, int64(maxEntries), length(t, s))
 
 	// Store one more → oldest evicted
-	_ = s.Store(ctx, []float32{99, 0}, resp("new"))
-	assert.Equal(t, maxEntries, s.Len(), "len must stay at maxEntries after eviction")
+	_ = s.Store(ctx, entry([]float32{99, 0}, "new"))
+	assert.Equal(t, int64(maxEntries), length(t, s), "len must stay at maxEntries after eviction")
 }
 
 func TestStore_FIFOEviction_OldestActuallyRemoved(t *testing.T) {
 	s := memory.NewStore(2)
 
 	// Сохраняем 3 различных вектора с порогом 0 чтобы Lookup всегда находил
-	// (порог 0 = вернёт любую запись с положительной similarity).
-	_ = s.Store(ctx, []float32{1, 0}, resp("oldest"))
-	_ = s.Store(ctx, []float32{0, 1}, resp("middle"))
-	_ = s.Store(ctx, []float32{-1, 0}, resp("newest")) // вытеснит "oldest"
+	// (порог 0 = вернёт любую запись с неотрицательной similarity).
+	_ = s.Store(ctx, entry([]float32{1, 0}, "oldest"))
+	_ = s.Store(ctx, entry([]float32{0, 1}, "middle"))
+	_ = s.Store(ctx, entry([]float32{-1, 0}, "newest")) // вытеснит "oldest"
 
 	// "oldest" имел вектор [1,0]; ищем именно его — теперь должна вернуться
 	// либо "middle" либо "newest", но НЕ "oldest".
-	entry, hit, err := s.Lookup(ctx, []float32{1, 0}, 0)
+	match, hit, err := s.Lookup(ctx, []float32{1, 0}, 0)
 	require.NoError(t, err)
 	require.True(t, hit)
-	assert.NotEqual(t, "oldest", entry.Response.Id, "oldest entry must be evicted by FIFO")
+	assert.NotEqual(t, "oldest", match.Entry.Response.Id, "oldest entry must be evicted by FIFO")
 }
 
 func TestStore_LookupThresholdEdge(t *testing.T) {
 	s := memory.NewStore(10)
 	vec := []float32{1, 0}
-	_ = s.Store(ctx, vec, resp("x"))
+	_ = s.Store(ctx, entry(vec, "x"))
 
 	// similarity с самим собой = 1.0; threshold = 1.0 → должен быть hit (sim >= threshold)
 	_, hit, err := s.Lookup(ctx, vec, 1.0)
@@ -117,7 +147,7 @@ func TestStore_ConcurrentAccessIsRaceSafe(t *testing.T) {
 		wg.Add(2)
 		go func(i int) {
 			defer wg.Done()
-			_ = s.Store(ctx, []float32{float32(i), 1}, resp("x"))
+			_ = s.Store(ctx, entry([]float32{float32(i), 1}, "x"))
 		}(i)
 		go func(i int) {
 			defer wg.Done()
@@ -127,16 +157,22 @@ func TestStore_ConcurrentAccessIsRaceSafe(t *testing.T) {
 
 	wg.Wait()
 	// Если запустить с `go test -race ./...`, гонок быть не должно.
-	assert.LessOrEqual(t, s.Len(), 100)
+	assert.LessOrEqual(t, length(t, s), int64(100))
 }
 
 func TestStore_StoreAndLen(t *testing.T) {
 	s := memory.NewStore(100)
-	assert.Equal(t, 0, s.Len())
+	assert.Equal(t, int64(0), length(t, s))
 
-	_ = s.Store(ctx, []float32{1, 0}, resp("x"))
-	assert.Equal(t, 1, s.Len())
+	_ = s.Store(ctx, entry([]float32{1, 0}, "x"))
+	assert.Equal(t, int64(1), length(t, s))
 
-	_ = s.Store(ctx, []float32{0, 1}, resp("y"))
-	assert.Equal(t, 2, s.Len())
+	_ = s.Store(ctx, entry([]float32{0, 1}, "y"))
+	assert.Equal(t, int64(2), length(t, s))
+}
+
+func TestStore_PingAndCloseAreNoops(t *testing.T) {
+	s := memory.NewStore(1)
+	assert.NoError(t, s.Ping(ctx))
+	assert.NoError(t, s.Close())
 }

@@ -18,7 +18,11 @@ type statsHandler interface {
 	Get(http.ResponseWriter, *http.Request)
 }
 
-func InitRouter(log logger.LoggerAdapter, proxyHandler proxyHandler, statsHandler statsHandler) chi.Router {
+type healthHandler interface {
+	Head(http.ResponseWriter, *http.Request)
+}
+
+func InitRouter(log logger.LoggerAdapter, proxyHandler proxyHandler, statsHandler statsHandler, healthHandler healthHandler) chi.Router {
 	router := chi.NewRouter()
 
 	router.Use(
@@ -26,7 +30,7 @@ func InitRouter(log logger.LoggerAdapter, proxyHandler proxyHandler, statsHandle
 	)
 
 	router.Get("/ping", handler.PingGetHandler)
-	router.Head("/healthcheck", handler.HealthcheckHeadHandler)
+	router.Head("/healthcheck", healthHandler.Head)
 	router.Get("/stats", statsHandler.Get)
 
 	router.Route("/v1", func(r chi.Router) {

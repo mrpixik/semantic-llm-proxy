@@ -2,6 +2,7 @@ package proxy_test
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -53,22 +54,20 @@ func (f *fakeEmbedder) Embed(_ context.Context, text string) ([]float32, error) 
 }
 
 type fakeCacheStore struct {
-	entry      model.CacheEntry
-	hit        bool
-	lookupErr  error
-	storeErr   error
-	storedVec  []float32
-	storedResp *dto.ChatCompletionResponse
+	match       model.CacheMatch
+	hit         bool
+	lookupErr   error
+	storeErr    error
+	storedEntry *model.CacheEntry
 }
 
-func (f *fakeCacheStore) Lookup(_ context.Context, _ []float32, _ float32) (model.CacheEntry, bool, error) {
-	return f.entry, f.hit, f.lookupErr
+func (f *fakeCacheStore) Lookup(_ context.Context, _ []float32, _ float32) (model.CacheMatch, bool, error) {
+	return f.match, f.hit, f.lookupErr
 }
 
-func (f *fakeCacheStore) Store(_ context.Context, vec []float32, resp dto.ChatCompletionResponse) error {
-	f.storedVec = vec
-	r := resp
-	f.storedResp = &r
+func (f *fakeCacheStore) Store(_ context.Context, entry model.CacheEntry) error {
+	e := entry
+	f.storedEntry = &e
 	return f.storeErr
 }
 
@@ -83,7 +82,7 @@ func (f *fakeMetrics) RecordMiss(time.Duration) { f.misses.Add(1) }
 // ---- хелперы ----
 
 type completer interface {
-	Complete(context.Context, *dto.ChatCompletionRequest) (*dto.ChatCompletionResponse, bool, error)
+	Complete(context.Context, *dto.ChatCompletionRequest) (*model.CompletionResult, error)
 }
 
 func newSvc(llm *fakeLLMProvider, emb *fakeEmbedder, cache *fakeCacheStore) completer {
@@ -98,11 +97,15 @@ func userMessages() []dto.Message {
 	return []dto.Message{{Role: "user", Content: "hi"}}
 }
 
-func cachedResp(content string) model.CacheEntry {
-	return model.CacheEntry{
-		Embedding: []float32{0.1},
-		Response:  dto.ChatCompletionResponse{Id: "cached", Choices: []dto.Choice{{Message: dto.Message{Content: content}}}},
-		CreatedAt: time.Now(),
+func cachedMatch(content string) model.CacheMatch {
+	return model.CacheMatch{
+		Entry: model.CacheEntry{
+			ID:        "entry-1",
+			Embedding: []float32{0.1},
+			Response:  dto.ChatCompletionResponse{Id: "cached", Choices: []dto.Choice{{Message: dto.Message{Content: content}}}},
+			CreatedAt: time.Now(),
+		},
+		Similarity: 0.93,
 	}
 }
 
@@ -113,7 +116,7 @@ func TestProxyService_Complete_StreamingRejected(t *testing.T) {
 	emb := &fakeEmbedder{vec: []float32{0.1}}
 	svc := newSvc(llm, emb, &fakeCacheStore{})
 
-	_, _, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{
+	_, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{
 		Stream: true, Messages: userMessages(),
 	})
 
@@ -125,7 +128,7 @@ func TestProxyService_Complete_StreamingRejected(t *testing.T) {
 func TestProxyService_Complete_EmptyMessagesRejected(t *testing.T) {
 	svc := newSvc(&fakeLLMProvider{}, &fakeEmbedder{}, &fakeCacheStore{})
 
-	_, _, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{})
+	_, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{})
 
 	require.ErrorIs(t, err, service.ErrEmptyMessages)
 }
@@ -134,7 +137,7 @@ func TestProxyService_Complete_NoUserMessageRejected(t *testing.T) {
 	emb := &fakeEmbedder{}
 	svc := newSvc(&fakeLLMProvider{}, emb, &fakeCacheStore{})
 
-	_, _, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{
+	_, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{
 		Messages: []dto.Message{
 			{Role: "system", Content: "be helpful"},
 			{Role: "assistant", Content: "ok"},
@@ -152,7 +155,7 @@ func TestProxyService_Complete_EmbeddingErrorPropagated(t *testing.T) {
 	emb := &fakeEmbedder{err: service.ErrEmbeddingUnavailable}
 	svc := newSvc(llm, emb, &fakeCacheStore{})
 
-	_, _, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
+	_, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
 
 	require.ErrorIs(t, err, service.ErrEmbeddingUnavailable)
 	assert.False(t, llm.called)
@@ -163,7 +166,7 @@ func TestProxyService_Complete_EmbedsLastUserMessage(t *testing.T) {
 	emb := &fakeEmbedder{vec: []float32{0.1, 0.2}}
 	svc := newSvc(llm, emb, &fakeCacheStore{})
 
-	_, _, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{
+	_, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{
 		Messages: []dto.Message{
 			{Role: "system", Content: "be terse"},
 			{Role: "user", Content: "first"},
@@ -178,51 +181,89 @@ func TestProxyService_Complete_EmbedsLastUserMessage(t *testing.T) {
 
 // ---- тесты cache hit ----
 
-func TestProxyService_Complete_CacheLookupError_MappedToInternal(t *testing.T) {
-	llm := &fakeLLMProvider{}
+func TestProxyService_Complete_CacheLookupError_FallsBackToLLM(t *testing.T) {
+	llm := &fakeLLMProvider{resp: &dto.ChatCompletionResponse{Id: "llm-resp"}}
 	emb := &fakeEmbedder{vec: []float32{0.1}}
-	cache := &fakeCacheStore{lookupErr: service.ErrInternalError}
-	svc := newSvc(llm, emb, cache)
+	cache := &fakeCacheStore{lookupErr: errors.New("qdrant: connection refused")}
+	m := &fakeMetrics{}
+	svc := newSvcWithMetrics(llm, emb, cache, m)
 
-	_, _, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
+	res, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
 
-	require.ErrorIs(t, err, service.ErrInternalError)
-	assert.False(t, llm.called, "LLM must not be called if cache lookup errored")
+	require.NoError(t, err, "cache outage must not fail the request")
+	assert.True(t, llm.called, "LLM must be called when cache lookup fails")
+	assert.False(t, res.CacheHit)
+	assert.Equal(t, "llm-resp", res.Response.Id)
+	assert.Equal(t, int64(1), m.misses.Load())
 }
 
 func TestProxyService_Complete_CacheHit_ReturnsCachedResponse(t *testing.T) {
-	cached := cachedResp("Paris")
-	cache := &fakeCacheStore{entry: cached, hit: true}
+	cache := &fakeCacheStore{match: cachedMatch("Paris"), hit: true}
 	llm := &fakeLLMProvider{}
 	emb := &fakeEmbedder{vec: []float32{0.1}}
 	svc := newSvc(llm, emb, cache)
 
-	resp, hit, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
+	res, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
 
 	require.NoError(t, err)
-	assert.True(t, hit)
-	assert.Equal(t, "cached", resp.Id)
+	assert.True(t, res.CacheHit)
+	assert.Equal(t, "cached", res.Response.Id)
+	assert.Equal(t, "entry-1", res.EntryID)
+	assert.InDelta(t, 0.93, res.Similarity, 1e-6)
 	assert.False(t, llm.called, "LLM must not be called on cache hit")
+	assert.Nil(t, cache.storedEntry, "nothing must be stored on cache hit")
 }
 
 // ---- тесты cache miss ----
 
 func TestProxyService_Complete_CacheMiss_CallsLLMAndStores(t *testing.T) {
-	llmResp := &dto.ChatCompletionResponse{Id: "llm-resp"}
+	llmResp := &dto.ChatCompletionResponse{Id: "llm-resp", Model: "llama3.2:latest"}
 	llm := &fakeLLMProvider{resp: llmResp}
 	emb := &fakeEmbedder{vec: []float32{0.1, 0.2}}
 	cache := &fakeCacheStore{hit: false}
 	svc := newSvc(llm, emb, cache)
 
-	resp, hit, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
+	res, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Model: "llama3.2", Messages: userMessages()})
 
 	require.NoError(t, err)
-	assert.False(t, hit)
-	assert.Equal(t, "llm-resp", resp.Id)
+	assert.False(t, res.CacheHit)
+	assert.Equal(t, "llm-resp", res.Response.Id)
 	assert.True(t, llm.called)
-	require.NotNil(t, cache.storedResp, "response must be stored in cache")
-	assert.Equal(t, "llm-resp", cache.storedResp.Id)
-	assert.Equal(t, []float32{0.1, 0.2}, cache.storedVec)
+
+	stored := cache.storedEntry
+	require.NotNil(t, stored, "response must be stored in cache")
+	assert.NotEmpty(t, stored.ID)
+	assert.Equal(t, stored.ID, res.EntryID, "result must point at the stored entry")
+	assert.Equal(t, "llm-resp", stored.Response.Id)
+	assert.Equal(t, []float32{0.1, 0.2}, stored.Embedding)
+	assert.Equal(t, "hi", stored.Prompt)
+	assert.Equal(t, "llama3.2:latest", stored.Model, "model must come from the LLM response")
+	assert.False(t, stored.CreatedAt.IsZero())
+	assert.Equal(t, stored.CreatedAt, stored.LastAccessAt)
+	assert.Zero(t, stored.AccessCount)
+}
+
+func TestProxyService_Complete_CacheMiss_ModelFallsBackToRequest(t *testing.T) {
+	cache := &fakeCacheStore{}
+	svc := newSvc(&fakeLLMProvider{resp: &dto.ChatCompletionResponse{Id: "r"}}, &fakeEmbedder{vec: []float32{0.1}}, cache)
+
+	_, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Model: "llama3.2", Messages: userMessages()})
+
+	require.NoError(t, err)
+	require.NotNil(t, cache.storedEntry)
+	assert.Equal(t, "llama3.2", cache.storedEntry.Model)
+}
+
+func TestProxyService_Complete_CacheMiss_EntryIDsAreUnique(t *testing.T) {
+	cache := &fakeCacheStore{}
+	svc := newSvc(&fakeLLMProvider{resp: &dto.ChatCompletionResponse{Id: "r"}}, &fakeEmbedder{vec: []float32{0.1}}, cache)
+
+	first, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
+	require.NoError(t, err)
+	second, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
+	require.NoError(t, err)
+
+	assert.NotEqual(t, first.EntryID, second.EntryID)
 }
 
 func TestProxyService_Complete_LLMErrorPropagated(t *testing.T) {
@@ -230,17 +271,17 @@ func TestProxyService_Complete_LLMErrorPropagated(t *testing.T) {
 	emb := &fakeEmbedder{vec: []float32{0.1}}
 	svc := newSvc(llm, emb, &fakeCacheStore{hit: false})
 
-	_, _, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
+	_, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
 
 	require.ErrorIs(t, err, service.ErrLLMUnavailable)
 }
 
 func TestProxyService_Complete_RecordsHitInMetrics(t *testing.T) {
-	cache := &fakeCacheStore{entry: cachedResp("Paris"), hit: true}
+	cache := &fakeCacheStore{match: cachedMatch("Paris"), hit: true}
 	m := &fakeMetrics{}
 	svc := newSvcWithMetrics(&fakeLLMProvider{}, &fakeEmbedder{vec: []float32{0.1}}, cache, m)
 
-	_, _, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
+	_, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
 
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), m.hits.Load())
@@ -256,7 +297,7 @@ func TestProxyService_Complete_RecordsMissInMetrics(t *testing.T) {
 		m,
 	)
 
-	_, _, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
+	_, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
 
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), m.hits.Load())
@@ -269,8 +310,9 @@ func TestProxyService_Complete_CacheStoreErrorIsNonFatal(t *testing.T) {
 	cache := &fakeCacheStore{hit: false, storeErr: service.ErrInternalError}
 	svc := newSvc(llm, emb, cache)
 
-	resp, _, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
+	res, err := svc.Complete(context.Background(), &dto.ChatCompletionRequest{Messages: userMessages()})
 
 	require.NoError(t, err, "cache store error must not fail the request")
-	assert.Equal(t, "r", resp.Id)
+	assert.Equal(t, "r", res.Response.Id)
+	assert.Empty(t, res.EntryID, "entry ID must be empty when nothing was stored")
 }

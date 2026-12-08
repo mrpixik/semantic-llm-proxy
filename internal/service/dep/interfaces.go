@@ -17,9 +17,12 @@ type EmbeddingProvider interface {
 	Embed(context.Context, string) ([]float32, error)
 }
 
+// CacheStore — хранилище семантического кэша (in-memory или Qdrant).
 type CacheStore interface {
-	Lookup(ctx context.Context, embedding []float32, threshold float32) (model.CacheEntry, bool, error)
-	Store(ctx context.Context, embedding []float32, resp dto.ChatCompletionResponse) error
+	// Lookup ищет самую похожую запись со сходством не ниже threshold.
+	Lookup(ctx context.Context, embedding []float32, threshold float32) (model.CacheMatch, bool, error)
+	// Store сохраняет запись; entry.ID должен быть заполнен.
+	Store(ctx context.Context, entry model.CacheEntry) error
 }
 
 type Metrics interface {

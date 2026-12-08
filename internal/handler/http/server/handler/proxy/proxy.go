@@ -4,15 +4,27 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 
 	"semantic-llm-proxy/internal/adapters"
 	"semantic-llm-proxy/internal/domain/dto"
 	"semantic-llm-proxy/internal/domain/errors/server"
+	"semantic-llm-proxy/internal/domain/model"
+)
+
+const (
+	// HeaderCache — hit или miss.
+	HeaderCache = "X-Cache"
+	// HeaderCacheEntryID — запись кэша: найденная при hit или созданная при miss.
+	// По нему smoke-бенч узнаёт, с какой записью совпал запрос, и считает ложные попадания.
+	HeaderCacheEntryID = "X-Cache-Entry-Id"
+	// HeaderCacheSimilarity — косинусное сходство запроса с найденной записью, только при hit.
+	HeaderCacheSimilarity = "X-Cache-Similarity"
 )
 
 // mockgen -source="internal/handler/http/server/handler/proxy/proxy.go" -destination="internal/handler/http/server/handler/proxy/mocks/mock_proxy_service.go"
 type proxyService interface {
-	Complete(context.Context, *dto.ChatCompletionRequest) (*dto.ChatCompletionResponse, bool, error)
+	Complete(context.Context, *dto.ChatCompletionRequest) (*model.CompletionResult, error)
 }
 
 type proxyHandler struct {
@@ -30,19 +42,23 @@ func (ph *proxyHandler) Post(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, hit, err := ph.service.Complete(r.Context(), &req)
+	res, err := ph.service.Complete(r.Context(), &req)
 	if err != nil {
 		adapters.WriteServiceError(w, err)
 		return
 	}
 
-	if hit {
-		w.Header().Set("X-Cache", "hit")
+	if res.CacheHit {
+		w.Header().Set(HeaderCache, "hit")
+		w.Header().Set(HeaderCacheSimilarity, strconv.FormatFloat(float64(res.Similarity), 'f', 4, 32))
 	} else {
-		w.Header().Set("X-Cache", "miss")
+		w.Header().Set(HeaderCache, "miss")
+	}
+	if res.EntryID != "" {
+		w.Header().Set(HeaderCacheEntryID, res.EntryID)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(resp)
+	_ = json.NewEncoder(w).Encode(res.Response)
 }
