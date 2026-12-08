@@ -17,10 +17,16 @@
 // (Ollama отвечает последовательно, около 1,5 с на запрос) и пропускную способность
 // прокси не характеризуют.
 //
+// Флаг -unique задаёт долю запросов с новым текстом: к тексту дописывается номер запроса
+// (« (ref N)»). Такой текст ещё не встречался кэшу эмбеддингов, и модель вычисляет его эмбеддинг,
+// но по смыслу он совпадает с исходным и попадает в семантический кэш. Чтобы это выполнялось
+// для каждого текста, прогрев отправляет и по одному помеченному варианту.
+//
 // Использование (прокси запущен):
 //
 //	go run ./test/load -c 100 -d 30s
 //	go run ./test/load -c 100 -rate 100 -d 60s
+//	go run ./test/load -c 100 -d 30s -unique 0.3
 //	go run ./test/load -c 100 -d 30s -label all-on -out results.jsonl
 package main
 
@@ -36,6 +42,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -80,6 +87,10 @@ type stats struct {
 		EmbeddingBatches  int64   `json:"embedding_batches"`
 		EmbeddingAvgBatch float64 `json:"embedding_avg_batch_size"`
 	} `json:"concurrency"`
+	EmbeddingCache struct {
+		Hits   int64 `json:"hits"`
+		Misses int64 `json:"misses"`
+	} `json:"embedding_cache"`
 	CacheType string `json:"cache_type"`
 }
 
@@ -98,6 +109,7 @@ type Summary struct {
 	Mode        string  `json:"mode"`
 	Clients     int     `json:"clients"`
 	Rate        float64 `json:"rate,omitempty"`
+	Unique      float64 `json:"unique,omitempty"`
 	DurationSec float64 `json:"duration_s"`
 	Requests    int     `json:"requests"`
 	Errors      int     `json:"errors"`
@@ -116,6 +128,8 @@ type Summary struct {
 	EmbeddingBatches  int64   `json:"embedding_batches"`
 	AvgBatch          float64 `json:"avg_batch"`
 	PeakConcurrency   int64   `json:"peak_concurrency"`
+	// Кэш эмбеддингов за время замера: доля текстов, которые не пришлось вычислять моделью.
+	EmbeddingCacheHitRate float64 `json:"embedding_cache_hit_rate"`
 }
 
 func main() {
@@ -127,6 +141,7 @@ func main() {
 	rate := flag.Float64("rate", 0, "requests per second; 0 — closed loop, each client sends back to back")
 	variants := flag.Int("variants", len(templates), "wrappers per query, 1.."+fmt.Sprint(len(templates)))
 	warmup := flag.Bool("warmup", true, "send every text once before measuring, so that the load hits the cache")
+	unique := flag.Float64("unique", 0, "share of requests with a new text (a numbered tag is appended), 0..1")
 	label := flag.String("label", "", "name of the proxy configuration, for the results file")
 	out := flag.String("out", "", "append the summary as a JSON line to this file")
 	flag.Parse()
@@ -144,15 +159,36 @@ func main() {
 			MaxConnsPerHost:     *clients,
 		},
 	}
+	body := func(text string) []byte {
+		b, _ := json.Marshal(chatRequest{Model: *model, Messages: []message{{Role: "user", Content: text}}})
+		return b
+	}
 	bodies := make([][]byte, len(texts))
 	for i, t := range texts {
-		bodies[i], _ = json.Marshal(chatRequest{Model: *model, Messages: []message{{Role: "user", Content: t}}})
+		bodies[i] = body(t)
 	}
 
 	if *warmup {
+		warmBodies := bodies
+		if *unique > 0 {
+			for _, t := range texts {
+				warmBodies = append(warmBodies, body(tagged(t, 0)))
+			}
+		}
 		t0 := time.Now()
-		hits, misses := warm(client, *baseURL, bodies)
-		fmt.Printf("warmup: %d texts in %s (hit %d, miss %d)\n", len(bodies), time.Since(t0).Round(time.Millisecond), hits, misses)
+		hits, misses := warm(client, *baseURL, warmBodies)
+		fmt.Printf("warmup: %d texts in %s (hit %d, miss %d)\n", len(warmBodies), time.Since(t0).Round(time.Millisecond), hits, misses)
+	}
+
+	// next выбирает тело следующего запроса: случайный текст набора, а с вероятностью unique —
+	// тот же текст с новым номером.
+	var seq atomic.Int64
+	next := func(rng *rand.Rand) []byte {
+		i := rng.IntN(len(texts))
+		if *unique > 0 && rng.Float64() < *unique {
+			return body(tagged(texts[i], seq.Add(1)))
+		}
+		return bodies[i]
 	}
 
 	before, err := fetchStats(client, *baseURL)
@@ -165,9 +201,9 @@ func main() {
 	mode := "closed"
 	if *rate > 0 {
 		mode = "rate"
-		samples, elapsed = runRate(client, *baseURL, bodies, *clients, *rate, *duration)
+		samples, elapsed = runRate(client, *baseURL, next, *clients, *rate, *duration)
 	} else {
-		samples, elapsed = runClosed(client, *baseURL, bodies, *clients, *duration)
+		samples, elapsed = runClosed(client, *baseURL, next, *clients, *duration)
 	}
 
 	after, err := fetchStats(client, *baseURL)
@@ -176,7 +212,7 @@ func main() {
 	}
 
 	sum := summarize(samples, elapsed, before, after)
-	sum.Label, sum.CacheType, sum.Mode, sum.Clients, sum.Rate = *label, after.CacheType, mode, *clients, *rate
+	sum.Label, sum.CacheType, sum.Mode, sum.Clients, sum.Rate, sum.Unique = *label, after.CacheType, mode, *clients, *rate, *unique
 	printSummary(sum)
 
 	if *out != "" {
@@ -184,6 +220,12 @@ func main() {
 			fail(err)
 		}
 	}
+}
+
+// tagged — текст с номером запроса: новый для кэша эмбеддингов, тот же по смыслу.
+// Метка в конце сдвигает эмбеддинг меньше всего (косинус с исходным текстом не ниже 0,86).
+func tagged(text string, n int64) string {
+	return fmt.Sprintf("%s (ref %d)", text, n)
 }
 
 func loadTexts(path string, variants int) ([]string, error) {
@@ -228,7 +270,7 @@ func warm(client *http.Client, baseURL string, bodies [][]byte) (hits, misses in
 }
 
 // runClosed — замкнутый цикл: каждый клиент отправляет следующий запрос сразу после ответа.
-func runClosed(client *http.Client, baseURL string, bodies [][]byte, clients int, d time.Duration) ([]sample, time.Duration) {
+func runClosed(client *http.Client, baseURL string, next func(*rand.Rand) []byte, clients int, d time.Duration) ([]sample, time.Duration) {
 	results := make([][]sample, clients)
 	start := time.Now()
 	deadline := start.Add(d)
@@ -237,7 +279,7 @@ func runClosed(client *http.Client, baseURL string, bodies [][]byte, clients int
 		wg.Go(func() {
 			rng := rand.New(rand.NewPCG(uint64(i), uint64(start.UnixNano())))
 			for time.Now().Before(deadline) {
-				results[i] = append(results[i], send(client, baseURL, bodies[rng.IntN(len(bodies))]))
+				results[i] = append(results[i], send(client, baseURL, next(rng)))
 			}
 		})
 	}
@@ -247,7 +289,7 @@ func runClosed(client *http.Client, baseURL string, bodies [][]byte, clients int
 
 // runRate — фиксированная интенсивность: запросы планируются через равные промежутки,
 // задержка отсчитывается от запланированного момента.
-func runRate(client *http.Client, baseURL string, bodies [][]byte, clients int, rate float64, d time.Duration) ([]sample, time.Duration) {
+func runRate(client *http.Client, baseURL string, next func(*rand.Rand) []byte, clients int, rate float64, d time.Duration) ([]sample, time.Duration) {
 	total := int(rate * d.Seconds())
 	interval := time.Duration(float64(time.Second) / rate)
 	type job struct {
@@ -273,7 +315,7 @@ func runRate(client *http.Client, baseURL string, bodies [][]byte, clients int, 
 	}
 	rng := rand.New(rand.NewPCG(1, uint64(start.UnixNano())))
 	for k := range total {
-		jobs <- job{at: start.Add(time.Duration(k) * interval), body: bodies[rng.IntN(len(bodies))]}
+		jobs <- job{at: start.Add(time.Duration(k) * interval), body: next(rng)}
 	}
 	close(jobs)
 	wg.Wait()
@@ -332,6 +374,12 @@ func summarize(samples []sample, elapsed time.Duration, before, after stats) Sum
 		s.AvgBatch = math.Round(texts/float64(s.EmbeddingBatches)*100) / 100
 	}
 	s.PeakConcurrency = after.Concurrency.Peak
+
+	ecHits := after.EmbeddingCache.Hits - before.EmbeddingCache.Hits
+	ecMisses := after.EmbeddingCache.Misses - before.EmbeddingCache.Misses
+	if ecHits+ecMisses > 0 {
+		s.EmbeddingCacheHitRate = math.Round(float64(ecHits)/float64(ecHits+ecMisses)*1000) / 1000
+	}
 	return s
 }
 
@@ -355,12 +403,16 @@ func printSummary(s Summary) {
 	} else {
 		fmt.Printf(" Mode:              closed loop, %d clients\n", s.Clients)
 	}
+	if s.Unique > 0 {
+		fmt.Printf(" New texts:         %.0f %% of requests\n", s.Unique*100)
+	}
 	fmt.Printf(" Duration:          %.1f s\n", s.DurationSec)
 	fmt.Printf(" Requests:          %d ok, %d errors\n", s.Requests, s.Errors)
 	fmt.Printf(" Throughput:        %.1f req/s\n", s.RPS)
 	fmt.Printf(" Latency, ms:       p50 %.1f, p95 %.1f, p99 %.1f, max %.1f\n", s.P50Ms, s.P95Ms, s.P99Ms, s.MaxMs)
 	fmt.Printf(" Cache:             hit %d, miss %d, shared %d\n", s.Hits, s.Misses, s.Shared)
 	fmt.Printf(" Single-flight:     exact %d, semantic %d followers\n", s.FollowersExact, s.FollowersSemantic)
+	fmt.Printf(" Embedding cache:   %.1f %% hits\n", s.EmbeddingCacheHitRate*100)
 	fmt.Printf(" Embedding batches: %d, %.2f texts on average\n", s.EmbeddingBatches, s.AvgBatch)
 	fmt.Printf(" Peak concurrency:  %d (since proxy start)\n", s.PeakConcurrency)
 	fmt.Println("=================================================")
