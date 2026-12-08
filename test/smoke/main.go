@@ -2,6 +2,11 @@
 // Запускает набор семантически кластеризованных запросов через прокси
 // и распечатывает агрегированную статистику hit rate / latency из /stats.
 //
+// Бенч считает и ложные попадания. При промахе прокси возвращает в X-Cache-Entry-Id
+// ID новой записи, и бенч запоминает, из какого кластера она пришла. При попадании
+// тот же заголовок указывает на найденную запись: если она из другого кластера,
+// попадание ложное (кэш вернул ответ на другой вопрос).
+//
 // Использование:
 //  1. Запустить прокси: `go run ./cmd`
 //  2. Прогнать бенч:    `go run ./test/smoke`
@@ -44,17 +49,32 @@ type latencyStats struct {
 }
 
 type snapshot struct {
-	Requests    int64        `json:"requests"`
-	Hits        int64        `json:"hits"`
-	Misses      int64        `json:"misses"`
-	HitRate     float64      `json:"hit_rate"`
-	HitLatency  latencyStats `json:"hit_latency"`
-	MissLatency latencyStats `json:"miss_latency"`
+	Requests     int64        `json:"requests"`
+	Hits         int64        `json:"hits"`
+	Misses       int64        `json:"misses"`
+	HitRate      float64      `json:"hit_rate"`
+	HitLatency   latencyStats `json:"hit_latency"`
+	MissLatency  latencyStats `json:"miss_latency"`
+	CacheEntries *int64       `json:"cache_entries"`
+}
+
+// chatResult — то, что бенч узнаёт о кэше из заголовков ответа.
+type chatResult struct {
+	cache      string // hit | miss
+	entryID    string // X-Cache-Entry-Id
+	similarity string // X-Cache-Similarity, только при hit
 }
 
 type clusterStat struct {
 	topic             string
 	total, hits, miss int
+	falseHits         int // попадание в запись другого кластера
+	earlierHits       int // попадание в запись, созданную не в этом прогоне (например, сохранённую в Qdrant)
+}
+
+// hitTotals — сводка по попаданиям всего прогона.
+type hitTotals struct {
+	requests, hits, falseHits, earlierHits int
 }
 
 func main() {
@@ -75,34 +95,58 @@ func main() {
 	}
 
 	client := &http.Client{Timeout: 5 * time.Minute}
-	total := 0
+	totals := hitTotals{}
 	clusterStats := make([]clusterStat, 0, len(qf.Clusters))
+	entryOwner := make(map[string]string) // ID записи → кластер, промах в котором её создал
 
 	for _, c := range qf.Clusters {
 		fmt.Printf("\n=== cluster: %s ===\n", c.Topic)
 		cs := clusterStat{topic: c.Topic}
 		for i, q := range c.Queries {
-			total++
+			totals.requests++
 			cs.total++
 			start := time.Now()
-			cacheStatus, err := sendChat(client, *baseURL, *model, q)
+			res, err := sendChat(client, *baseURL, *model, q)
 			dur := time.Since(start)
 			if err != nil {
 				fmt.Printf("  [%d] ERROR: %v\n", i+1, err)
 				continue
 			}
-			switch cacheStatus {
+
+			note := ""
+			switch res.cache {
 			case "hit":
 				cs.hits++
+				totals.hits++
+				owner, known := entryOwner[res.entryID]
+				switch {
+				case !known:
+					cs.earlierHits++
+					totals.earlierHits++
+					note = "  (entry from an earlier run)"
+				case owner != c.Topic:
+					cs.falseHits++
+					totals.falseHits++
+					note = "  <- FALSE HIT: matched " + owner
+				}
 			case "miss":
 				cs.miss++
+				if res.entryID != "" {
+					entryOwner[res.entryID] = c.Topic
+				}
 			}
-			fmt.Printf("  [%d] %-7s %6d ms  %q\n", i+1, "X-Cache:"+cacheStatus, dur.Milliseconds(), trunc(q, 60))
+
+			sim := ""
+			if res.similarity != "" {
+				sim = "sim=" + res.similarity
+			}
+			fmt.Printf("  [%d] %-7s %6d ms  %-10s %q%s\n",
+				i+1, "X-Cache:"+res.cache, dur.Milliseconds(), sim, trunc(q, 60), note)
 		}
 		clusterStats = append(clusterStats, cs)
 	}
 
-	fmt.Printf("\nsent %d requests, fetching /stats...\n", total)
+	fmt.Printf("\nsent %d requests, fetching /stats...\n", totals.requests)
 	time.Sleep(200 * time.Millisecond) // дать серверу дописать метрики
 
 	stats, err := fetchStats(client, *baseURL)
@@ -110,46 +154,50 @@ func main() {
 		fmt.Fprintf(os.Stderr, "fetch stats: %v\n", err)
 		os.Exit(1)
 	}
-	printReport(stats)
+	printReport(stats, totals)
 	printPerCluster(clusterStats)
 }
 
 func printPerCluster(cs []clusterStat) {
 	fmt.Println()
 	fmt.Println("================ PER-CLUSTER BREAKDOWN =============")
-	fmt.Printf(" %-20s %5s %5s %7s %9s\n", "Cluster", "N", "hits", "misses", "hit_rate")
+	fmt.Printf(" %-20s %5s %5s %7s %6s %9s\n", "Cluster", "N", "hits", "misses", "false", "hit_rate")
 	fmt.Println("----------------------------------------------------")
 	for _, c := range cs {
 		var rate float64
 		if c.total > 0 {
 			rate = float64(c.hits) / float64(c.total) * 100
 		}
-		fmt.Printf(" %-20s %5d %5d %7d %8.1f%%\n", c.topic, c.total, c.hits, c.miss, rate)
+		fmt.Printf(" %-20s %5d %5d %7d %6d %8.1f%%\n", c.topic, c.total, c.hits, c.miss, c.falseHits, rate)
 	}
 	fmt.Println("====================================================")
 }
 
-func sendChat(client *http.Client, baseURL, model, prompt string) (string, error) {
+func sendChat(client *http.Client, baseURL, model, prompt string) (chatResult, error) {
 	body, _ := json.Marshal(chatRequest{
 		Model:    model,
 		Messages: []message{{Role: "user", Content: prompt}},
 	})
 	req, err := http.NewRequest(http.MethodPost, baseURL+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return chatResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return chatResult{}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("status %d", resp.StatusCode)
+		return chatResult{}, fmt.Errorf("status %d", resp.StatusCode)
 	}
-	return resp.Header.Get("X-Cache"), nil
+	return chatResult{
+		cache:      resp.Header.Get("X-Cache"),
+		entryID:    resp.Header.Get("X-Cache-Entry-Id"),
+		similarity: resp.Header.Get("X-Cache-Similarity"),
+	}, nil
 }
 
 func fetchStats(client *http.Client, baseURL string) (snapshot, error) {
@@ -165,13 +213,32 @@ func fetchStats(client *http.Client, baseURL string) (snapshot, error) {
 	return s, nil
 }
 
-func printReport(s snapshot) {
+func printReport(s snapshot, t hitTotals) {
 	fmt.Println()
 	fmt.Println("================ SMOKE BENCH REPORT ================")
 	fmt.Printf(" Total requests:  %d\n", s.Requests)
 	fmt.Printf(" Cache hits:      %d\n", s.Hits)
 	fmt.Printf(" Cache misses:    %d\n", s.Misses)
 	fmt.Printf(" Hit rate:        %.1f%%\n", s.HitRate*100)
+	if s.CacheEntries != nil {
+		fmt.Printf(" Cache entries:   %d\n", *s.CacheEntries)
+	}
+	fmt.Println("----------------------------------------------------")
+	verified := t.hits - t.earlierHits
+	correct := verified - t.falseHits
+	if verified > 0 {
+		fmt.Printf(" False hits:      %d of %d verified (precision %.1f%%)\n",
+			t.falseHits, verified, float64(correct)/float64(verified)*100)
+	} else {
+		fmt.Printf(" False hits:      %d\n", t.falseHits)
+	}
+	if t.earlierHits > 0 {
+		// Кластер таких записей неизвестен, поэтому долю верных попаданий не считаем.
+		fmt.Printf(" Hits on entries from earlier runs: %d (not verified)\n", t.earlierHits)
+	} else if t.requests > 0 {
+		fmt.Printf(" Correct hits:    %d of %d requests (%.1f%%)\n",
+			correct, t.requests, float64(correct)/float64(t.requests)*100)
+	}
 	fmt.Println("----------------------------------------------------")
 	fmt.Printf(" HIT  latency  (n=%d): p50=%.1f ms  p95=%.1f ms  p99=%.1f ms\n",
 		s.HitLatency.Count, s.HitLatency.P50Ms, s.HitLatency.P95Ms, s.HitLatency.P99Ms)
