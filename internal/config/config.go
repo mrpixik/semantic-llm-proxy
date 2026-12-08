@@ -38,7 +38,8 @@ type Embedding struct {
 }
 
 type Cache struct {
-	Threshold  float32 `env:"THRESHOLD" envDefault:"0.85"`
+	// 0.75 — рабочая точка, выбранная по итогам sweep'а порога в семестре 1 (hit rate 70,8 %).
+	Threshold  float32 `env:"THRESHOLD" envDefault:"0.75"`
 	MaxEntries int     `env:"MAX_ENTRIES" envDefault:"1000"`
 }
 
