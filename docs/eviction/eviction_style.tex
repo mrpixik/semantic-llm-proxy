@@ -1,0 +1,41 @@
+% Стиль графиков сравнения политик вытеснения (pgfplots).
+% Подключение в преамбуле отчёта:
+%   \usepackage{pgfplots}
+%   \usepgfplotslibrary{groupplots}
+%   \pgfplotsset{compat=1.18}
+%   \input{eviction/eviction_style.tex}
+% \evictiondir — папка с CSV, которые пишет cmd/evictsim.
+\providecommand{\evictiondir}{eviction}
+\usetikzlibrary{calc} % для размещения общей легенды над группой графиков
+
+% Категориальная палитра (слоты 1–4, порядок фиксирован, проверен валидатором:
+% различимость при дальтонизме ΔE ≥ 11,8). Цвет закреплён за политикой во всех графиках.
+\definecolor{evFIFO}{HTML}{257DE0}   % синий
+\definecolor{evLRU}{HTML}{F47230}    % оранжевый
+\definecolor{evTTL}{HTML}{00B894}    % бирюзовый
+\definecolor{evHybrid}{HTML}{F2A600} % жёлтый
+\definecolor{evGrid}{HTML}{E7E7E7}
+\definecolor{evAxis}{HTML}{C2C2C2}
+\definecolor{evInk}{HTML}{666666}
+
+% Три светлых цвета слабо контрастируют с белым фоном, поэтому у каждой линии
+% свой маркер — политики различимы и при чёрно-белой печати.
+\pgfplotsset{
+  evaxis/.style={
+    axis lines=left,
+    axis line style={evAxis},
+    tick style={evAxis},
+    grid=major,
+    major grid style={evGrid, line width=0.4pt},
+    ticklabel style={font=\footnotesize, text=evInk},
+    label style={font=\small},
+    title style={font=\small},
+    legend style={font=\footnotesize, draw=none, fill=none},
+    legend cell align=left,
+  },
+  evmark/.style={mark options={solid, draw=white, line width=0.5pt, fill=#1}},
+  evFIFO/.style={color=evFIFO, line width=1pt, mark=*, mark size=1.8pt, evmark=evFIFO},
+  evLRU/.style={color=evLRU, line width=1pt, mark=square*, mark size=1.7pt, evmark=evLRU},
+  evTTL/.style={color=evTTL, line width=1pt, mark=triangle*, mark size=2.2pt, evmark=evTTL},
+  evHybrid/.style={color=evHybrid, line width=1pt, mark=diamond*, mark size=2.3pt, evmark=evHybrid},
+}

@@ -1,0 +1,43 @@
+% Доля попаданий в зависимости от TTL при ёмкости 1000 записей.
+% FIFO и LRU от TTL не зависят и показаны для сравнения.
+% Нужен eviction_style.tex. Пример:
+%   \begin{figure}[H]\centering\input{eviction/fig_ttl.tex}
+%   \caption{Доля попаданий в зависимости от TTL (ёмкость 1000)}\label{fig:eviction-ttl}\end{figure}
+\begin{tikzpicture}
+\begin{groupplot}[
+  evaxis,
+  group style={group size=3 by 1, horizontal sep=0.9cm, y descriptions at=edge left},
+  width=0.375\textwidth, height=5.4cm,
+  xmode=log,
+  xtick={10,30,60,120,240,480},
+  xticklabels={10,30,60,120,240,480},
+  xticklabel style={rotate=45, anchor=north east, inner sep=1pt},
+  xlabel={TTL, мин},
+  ymin=0, ymax=70, ytick={0,20,40,60},
+  legend columns=4,
+  legend to name=evTTLLegend,
+]
+\nextgroupplot[title={\texttt{zipf}}, ylabel={Доля попаданий, \%}]
+\addplot[evFIFO] table[x=ttl_min, y=fifo, col sep=comma] {\evictiondir/ttl_zipf.csv};
+\addlegendentry{FIFO}
+\addplot[evLRU] table[x=ttl_min, y=lru, col sep=comma] {\evictiondir/ttl_zipf.csv};
+\addlegendentry{LRU}
+\addplot[evTTL] table[x=ttl_min, y=ttl, col sep=comma] {\evictiondir/ttl_zipf.csv};
+\addlegendentry{TTL}
+\addplot[evHybrid] table[x=ttl_min, y=hybrid, col sep=comma] {\evictiondir/ttl_zipf.csv};
+\addlegendentry{Hybrid}
+
+\nextgroupplot[title={\texttt{drift}}]
+\addplot[evFIFO] table[x=ttl_min, y=fifo, col sep=comma] {\evictiondir/ttl_drift.csv};
+\addplot[evLRU] table[x=ttl_min, y=lru, col sep=comma] {\evictiondir/ttl_drift.csv};
+\addplot[evTTL] table[x=ttl_min, y=ttl, col sep=comma] {\evictiondir/ttl_drift.csv};
+\addplot[evHybrid] table[x=ttl_min, y=hybrid, col sep=comma] {\evictiondir/ttl_drift.csv};
+
+\nextgroupplot[title={\texttt{scan}}]
+\addplot[evFIFO] table[x=ttl_min, y=fifo, col sep=comma] {\evictiondir/ttl_scan.csv};
+\addplot[evLRU] table[x=ttl_min, y=lru, col sep=comma] {\evictiondir/ttl_scan.csv};
+\addplot[evTTL] table[x=ttl_min, y=ttl, col sep=comma] {\evictiondir/ttl_scan.csv};
+\addplot[evHybrid] table[x=ttl_min, y=hybrid, col sep=comma] {\evictiondir/ttl_scan.csv};
+\end{groupplot}
+\node[anchor=south] at ($(group c2r1.north) + (0, 0.55cm)$) {\pgfplotslegendfromname{evTTLLegend}};
+\end{tikzpicture}
