@@ -19,8 +19,10 @@
 //
 // Флаг -unique задаёт долю запросов с новым текстом: к тексту дописывается номер запроса
 // (« (ref N)»). Такой текст ещё не встречался кэшу эмбеддингов, и модель вычисляет его эмбеддинг,
-// но по смыслу он совпадает с исходным и попадает в семантический кэш. Чтобы это выполнялось
-// для каждого текста, прогрев отправляет и по одному помеченному варианту.
+// но по смыслу он совпадает с исходным и попадает в семантический кэш. Чтобы это выполнялось,
+// прогрев отправляет и по одному помеченному варианту каждого текста, а новые тексты строятся
+// только из тех, чей помеченный вариант нашёл запись с запасом по сходству (не ниже 0,85)
+// или сам стал записью: иначе другой номер мог бы увести текст за порог, и запрос ушёл бы в LLM.
 //
 // Использование (прокси запущен):
 //
@@ -41,6 +43,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -95,11 +98,12 @@ type stats struct {
 }
 
 type sample struct {
-	latency time.Duration
-	status  int
-	cache   string
-	shared  bool
-	err     error
+	latency    time.Duration
+	status     int
+	cache      string
+	shared     bool
+	similarity float64 // X-Cache-Similarity
+	err        error
 }
 
 // Summary — результат прогона; с флагом -out дописывается строкой JSON в файл.
@@ -168,6 +172,12 @@ func main() {
 		bodies[i] = body(t)
 	}
 
+	// taggable — тексты, из которых можно строить новые: по умолчанию все.
+	taggable := make([]int, len(texts))
+	for i := range taggable {
+		taggable[i] = i
+	}
+
 	if *warmup {
 		warmBodies := bodies
 		if *unique > 0 {
@@ -176,19 +186,38 @@ func main() {
 			}
 		}
 		t0 := time.Now()
-		hits, misses := warm(client, *baseURL, warmBodies)
-		fmt.Printf("warmup: %d texts in %s (hit %d, miss %d)\n", len(warmBodies), time.Since(t0).Round(time.Millisecond), hits, misses)
+		res := warm(client, *baseURL, warmBodies)
+		hits := 0
+		for _, r := range res {
+			if r.hit {
+				hits++
+			}
+		}
+		fmt.Printf("warmup: %d texts in %s (hit %d, miss %d)\n", len(warmBodies), time.Since(t0).Round(time.Millisecond), hits, len(res)-hits)
+
+		if *unique > 0 {
+			taggable = taggable[:0]
+			for i := range texts {
+				if probe := res[len(texts)+i]; !probe.hit || probe.similarity >= taggedMargin {
+					taggable = append(taggable, i)
+				}
+			}
+			fmt.Printf("new texts are built from %d of %d texts\n", len(taggable), len(texts))
+		}
+	}
+	if len(taggable) == 0 {
+		fail(fmt.Errorf("no text can be tagged safely"))
 	}
 
 	// next выбирает тело следующего запроса: случайный текст набора, а с вероятностью unique —
-	// тот же текст с новым номером.
+	// новый текст: подходящий текст набора с новым номером.
 	var seq atomic.Int64
 	next := func(rng *rand.Rand) []byte {
-		i := rng.IntN(len(texts))
 		if *unique > 0 && rng.Float64() < *unique {
+			i := taggable[rng.IntN(len(taggable))]
 			return body(tagged(texts[i], seq.Add(1)))
 		}
-		return bodies[i]
+		return bodies[rng.IntN(len(texts))]
 	}
 
 	before, err := fetchStats(client, *baseURL)
@@ -221,6 +250,10 @@ func main() {
 		}
 	}
 }
+
+// taggedMargin — сходство помеченного варианта с найденной записью, при котором другой
+// номер не уведёт текст за порог кэша (0,75).
+const taggedMargin = 0.85
 
 // tagged — текст с номером запроса: новый для кэша эмбеддингов, тот же по смыслу.
 // Метка в конце сдвигает эмбеддинг меньше всего (косинус с исходным текстом не ниже 0,86).
@@ -255,18 +288,22 @@ func loadTexts(path string, variants int) ([]string, error) {
 	return texts, nil
 }
 
+// warmResult — исход прогревочного запроса: попадание и сходство с найденной записью.
+type warmResult struct {
+	hit        bool
+	similarity float64
+}
+
 // warm отправляет каждый текст по одному разу и по очереди: промахи идут в LLM, который
 // всё равно отвечает последовательно, а при параллельном прогреве без single-flight
 // одинаковые по смыслу тексты промахнулись бы одновременно и дошли до LLM каждый.
-func warm(client *http.Client, baseURL string, bodies [][]byte) (hits, misses int) {
-	for _, b := range bodies {
-		if s := send(client, baseURL, b); s.cache == "hit" {
-			hits++
-		} else {
-			misses++
-		}
+func warm(client *http.Client, baseURL string, bodies [][]byte) []warmResult {
+	res := make([]warmResult, len(bodies))
+	for i, b := range bodies {
+		s := send(client, baseURL, b)
+		res[i] = warmResult{hit: s.cache == "hit", similarity: s.similarity}
 	}
-	return hits, misses
+	return res
 }
 
 // runClosed — замкнутый цикл: каждый клиент отправляет следующий запрос сразу после ответа.
@@ -330,11 +367,13 @@ func send(client *http.Client, baseURL string, body []byte) sample {
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
+	sim, _ := strconv.ParseFloat(resp.Header.Get("X-Cache-Similarity"), 64)
 	return sample{
-		latency: time.Since(t),
-		status:  resp.StatusCode,
-		cache:   resp.Header.Get("X-Cache"),
-		shared:  resp.Header.Get("X-Cache-Shared") == "true",
+		latency:    time.Since(t),
+		status:     resp.StatusCode,
+		cache:      resp.Header.Get("X-Cache"),
+		shared:     resp.Header.Get("X-Cache-Shared") == "true",
+		similarity: sim,
 	}
 }
 
