@@ -47,9 +47,13 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
-| `CACHE_TYPE` | `memory` | `memory` — список в памяти (FIFO), `qdrant` — векторная БД |
+| `CACHE_TYPE` | `memory` | `memory` — список в памяти, `qdrant` — векторная БД |
 | `CACHE_THRESHOLD` | `0.75` | минимальное косинусное сходство для попадания |
-| `CACHE_MAX_ENTRIES` | `1000` | предел записей in-memory кэша; на Qdrant пока не действует |
+| `CACHE_MAX_ENTRIES` | `1000` | предел записей; при переполнении работает политика вытеснения; 0 — без предела |
+| `CACHE_EVICTION_POLICY` | `hybrid` | `fifo`, `lru`, `ttl` или `hybrid` |
+| `CACHE_TTL_SECONDS` | `3600` | срок жизни записи для `ttl` и `hybrid` |
+| `CACHE_CLEANUP_INTERVAL_SECS` | `60` | период фоновой очистки истёкших записей |
+| `CACHE_TTL_WEIGHT`, `CACHE_LRU_WEIGHT`, `CACHE_LFU_WEIGHT` | `0.25`, `0.25`, `0.5` | веса оценки `hybrid` |
 | `QDRANT_HOST` | `127.0.0.1` | хост Qdrant; не `localhost`, см. ниже |
 | `QDRANT_PORT` | `6334` | gRPC-порт: Go-клиент работает по gRPC, а не по REST (6333) |
 | `QDRANT_COLLECTION` | `semantic_cache` | коллекция с записями кэша |
@@ -61,14 +65,31 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 Остальные переменные: `ENVIRONMENT`, `HTTP_*`, `LLM_*`, `EMBEDDING_*`.
 
+## Вытеснение
+
+| Политика | Кого вытесняет при переполнении | Срок жизни записи |
+|---|---|---|
+| `fifo` | самую старую запись | не ограничен |
+| `lru` | запись, к которой дольше всех не обращались | не ограничен |
+| `ttl` | самую старую запись | `CACHE_TTL_SECONDS` с момента создания |
+| `hybrid` | запись с наибольшей оценкой: давно создана, давно не использовалась, редко запрашивается | `CACHE_TTL_SECONDS` с момента создания |
+
+Истёкшие записи не отдаются клиенту и удаляются фоновой очисткой. В Qdrant состояние политики хранится
+в payload с индексами, и жертвы выбираются сортировкой на стороне базы.
+
+По умолчанию стоит `hybrid`: в симуляции на малых ёмкостях он выигрывает у остальных политик,
+а TTL ограничивает возраст ответа. Модель, графики сравнения и подбор весов — в
+[docs/eviction/README.md](docs/eviction/README.md); пересчитать их можно командой `go run ./cmd/evictsim`.
+
 ## Эндпоинты
 
 - `POST /v1/chat/completions` — OpenAI-совместимый chat. Заголовки ответа:
   - `X-Cache: hit|miss`;
   - `X-Cache-Entry-Id` — ID записи кэша: найденной при hit или созданной при miss;
   - `X-Cache-Similarity` — сходство запроса с найденной записью, только при hit.
-- `GET  /stats` — счётчики (requests, hits, misses, hit_rate), латентности (p50, p95, p99) отдельно по hit/miss
-  и размер кэша `cache_entries`.
+- `GET  /stats` — счётчики (requests, hits, misses, hit_rate), латентности (p50, p95, p99) отдельно по hit/miss,
+  состояние кэша (`cache_type`, `cache_policy`, `cache_entries`, `cache_max_entries`, `cache_utilization`)
+  и число вытесненных записей `evictions` — при переполнении и по истечении TTL.
 - `GET  /ping` — процесс жив (liveness).
 - `HEAD /healthcheck` — 204, если хранилище кэша доступно, иначе 503 (readiness).
 
