@@ -18,8 +18,12 @@ const (
 	// HeaderCacheEntryID — запись кэша: найденная при hit или созданная при miss.
 	// По нему smoke-бенч узнаёт, с какой записью совпал запрос, и считает ложные попадания.
 	HeaderCacheEntryID = "X-Cache-Entry-Id"
-	// HeaderCacheSimilarity — косинусное сходство запроса с найденной записью, только при hit.
+	// HeaderCacheSimilarity — косинусное сходство запроса с найденной записью при hit
+	// или с запросом, к вычислению которого запрос присоединился по близости эмбеддингов.
 	HeaderCacheSimilarity = "X-Cache-Similarity"
+	// HeaderCacheShared — "true", если ответ вычислен параллельным запросом (single-flight):
+	// при X-Cache: miss такой запрос не обращался к LLM сам.
+	HeaderCacheShared = "X-Cache-Shared"
 )
 
 // mockgen -source="internal/handler/http/server/handler/proxy/proxy.go" -destination="internal/handler/http/server/handler/proxy/mocks/mock_proxy_service.go"
@@ -50,9 +54,14 @@ func (ph *proxyHandler) Post(w http.ResponseWriter, r *http.Request) {
 
 	if res.CacheHit {
 		w.Header().Set(HeaderCache, "hit")
-		w.Header().Set(HeaderCacheSimilarity, strconv.FormatFloat(float64(res.Similarity), 'f', 4, 32))
 	} else {
 		w.Header().Set(HeaderCache, "miss")
+	}
+	if res.Similarity > 0 {
+		w.Header().Set(HeaderCacheSimilarity, strconv.FormatFloat(float64(res.Similarity), 'f', 4, 32))
+	}
+	if res.Shared {
+		w.Header().Set(HeaderCacheShared, "true")
 	}
 	if res.EntryID != "" {
 		w.Header().Set(HeaderCacheEntryID, res.EntryID)

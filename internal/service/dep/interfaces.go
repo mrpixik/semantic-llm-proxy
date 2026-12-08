@@ -28,4 +28,9 @@ type CacheStore interface {
 type Metrics interface {
 	RecordHit(time.Duration)
 	RecordMiss(time.Duration)
+	// RecordShared — ответ получен от параллельного запроса, который сам обратился к LLM.
+	RecordShared(time.Duration)
+	// RecordCoalesced — запрос присоединился к уже выполняющемуся вычислению
+	// (observability.CoalescedExact или observability.CoalescedSemantic).
+	RecordCoalesced(kind string)
 }

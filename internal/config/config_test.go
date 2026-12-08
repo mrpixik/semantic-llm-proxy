@@ -115,5 +115,70 @@ func TestDefaults(t *testing.T) {
 	assert.InDelta(t, 0.25, c.Cache.TTLWeight, 1e-9)
 	assert.InDelta(t, 0.25, c.Cache.LRUWeight, 1e-9)
 	assert.InDelta(t, 0.5, c.Cache.LFUWeight, 1e-9)
+
+	assert.Equal(t, 1000, c.HTTP.MaxConnections)
+	assert.Equal(t, 120*time.Second, c.HTTP.WriteTimeout, "must exceed the LLM timeout")
+	assert.Equal(t, 60*time.Second, c.HTTP.ShutdownTimeout, "long enough for an in-flight LLM call")
+	assert.Equal(t, 1024, c.Qdrant.TouchQueue)
+	assert.Equal(t, config.Concurrency{
+		Singleflight:   true,
+		SemanticFlight: true,
+		LookupWorkers:  8,
+		LookupQueue:    1024,
+		EmbedWorkers:   2,
+		EmbedQueue:     1024,
+		EmbedBatchSize: 32,
+		EmbedBatchWait: 0,
+	}, c.Concurrency)
 	assert.NoError(t, c.Validate())
+}
+
+func TestValidate_WriteTimeoutMustExceedLLMTimeout(t *testing.T) {
+	c := validConfig()
+	c.LLM.RequestTimeout = 60 * time.Second
+	c.HTTP.WriteTimeout = 30 * time.Second
+	require.ErrorContains(t, c.Validate(), "HTTP_WRITE_TIMEOUT")
+
+	c.HTTP.WriteTimeout = 0 // без таймаута записи
+	require.NoError(t, c.Validate())
+	c.HTTP.WriteTimeout = 90 * time.Second
+	require.NoError(t, c.Validate())
+}
+
+func TestValidate_ConcurrencyValues(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*config.Config)
+		want   string
+	}{
+		{"negative connections", func(c *config.Config) { c.HTTP.MaxConnections = -1 }, "HTTP_MAX_CONNECTIONS"},
+		{"negative touch queue", func(c *config.Config) { c.Qdrant.TouchQueue = -1 }, "QDRANT_TOUCH_QUEUE"},
+		{"negative lookup workers", func(c *config.Config) { c.Concurrency.LookupWorkers = -2 }, "CONCURRENCY_LOOKUP_WORKERS"},
+		{"negative embed queue", func(c *config.Config) { c.Concurrency.EmbedQueue = -1 }, "CONCURRENCY_EMBED_QUEUE"},
+		{"empty batches", func(c *config.Config) {
+			c.Concurrency.EmbedWorkers = 2
+			c.Concurrency.EmbedBatchSize = 0
+		}, "CONCURRENCY_EMBED_BATCH_SIZE"},
+		{"negative batch wait", func(c *config.Config) { c.Concurrency.EmbedBatchWait = -time.Millisecond }, "CONCURRENCY_EMBED_BATCH_WAIT"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := validConfig()
+			tt.mutate(&c)
+			require.ErrorContains(t, c.Validate(), tt.want)
+		})
+	}
+
+	c := validConfig()
+	c.Concurrency = config.Concurrency{} // всё выключено — допустимо
+	require.NoError(t, c.Validate())
+}
+
+func TestFlightTimeout(t *testing.T) {
+	c := config.Config{
+		LLM:       config.LLM{RequestTimeout: 60 * time.Second},
+		Embedding: config.Embedding{RequestTimeout: 10 * time.Second},
+		Qdrant:    config.Qdrant{Timeout: 3 * time.Second},
+	}
+	assert.Equal(t, 79*time.Second, c.FlightTimeout())
 }

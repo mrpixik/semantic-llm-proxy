@@ -22,7 +22,15 @@ type healthHandler interface {
 	Head(http.ResponseWriter, *http.Request)
 }
 
-func InitRouter(log logger.LoggerAdapter, proxyHandler proxyHandler, statsHandler statsHandler, healthHandler healthHandler) chi.Router {
+// InitRouter собирает маршруты. inFlight учитывает запросы к /v1 в метриках конкурентности;
+// служебные /ping, /healthcheck и /stats в них не попадают. inFlight может быть nil.
+func InitRouter(
+	log logger.LoggerAdapter,
+	inFlight middleware.InFlightTracker,
+	proxyHandler proxyHandler,
+	statsHandler statsHandler,
+	healthHandler healthHandler,
+) chi.Router {
 	router := chi.NewRouter()
 
 	router.Use(
@@ -34,6 +42,9 @@ func InitRouter(log logger.LoggerAdapter, proxyHandler proxyHandler, statsHandle
 	router.Get("/stats", statsHandler.Get)
 
 	router.Route("/v1", func(r chi.Router) {
+		if inFlight != nil {
+			r.Use(middleware.WithInFlight(inFlight))
+		}
 		r.Post("/chat/completions", proxyHandler.Post)
 	})
 

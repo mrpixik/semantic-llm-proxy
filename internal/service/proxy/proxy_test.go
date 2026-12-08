@@ -14,6 +14,7 @@ import (
 	"semantic-llm-proxy/internal/domain/dto"
 	"semantic-llm-proxy/internal/domain/errors/service"
 	"semantic-llm-proxy/internal/domain/model"
+	"semantic-llm-proxy/internal/observability"
 	"semantic-llm-proxy/internal/service/proxy"
 )
 
@@ -72,12 +73,24 @@ func (f *fakeCacheStore) Store(_ context.Context, entry model.CacheEntry) error 
 }
 
 type fakeMetrics struct {
-	hits   atomic.Int64
-	misses atomic.Int64
+	hits     atomic.Int64
+	misses   atomic.Int64
+	shared   atomic.Int64
+	exact    atomic.Int64
+	semantic atomic.Int64
 }
 
-func (f *fakeMetrics) RecordHit(time.Duration)  { f.hits.Add(1) }
-func (f *fakeMetrics) RecordMiss(time.Duration) { f.misses.Add(1) }
+func (f *fakeMetrics) RecordHit(time.Duration)    { f.hits.Add(1) }
+func (f *fakeMetrics) RecordMiss(time.Duration)   { f.misses.Add(1) }
+func (f *fakeMetrics) RecordShared(time.Duration) { f.shared.Add(1) }
+func (f *fakeMetrics) RecordCoalesced(kind string) {
+	switch kind {
+	case observability.CoalescedExact:
+		f.exact.Add(1)
+	case observability.CoalescedSemantic:
+		f.semantic.Add(1)
+	}
+}
 
 // ---- хелперы ----
 

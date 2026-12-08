@@ -72,7 +72,8 @@ func TestProxyHandler_Post_CacheMiss_SetsHeaders(t *testing.T) {
 	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
 	assert.Equal(t, "miss", w.Header().Get(proxyhandler.HeaderCache))
 	assert.Equal(t, "entry-new", w.Header().Get(proxyhandler.HeaderCacheEntryID))
-	assert.Empty(t, w.Header().Get(proxyhandler.HeaderCacheSimilarity), "similarity is only sent on hit")
+	assert.Empty(t, w.Header().Get(proxyhandler.HeaderCacheSimilarity), "no similarity for an own miss")
+	assert.Empty(t, w.Header().Get(proxyhandler.HeaderCacheShared), "own miss is not shared")
 
 	var got dto.ChatCompletionResponse
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
@@ -99,6 +100,48 @@ func TestProxyHandler_Post_CacheHit_SetsHeaders(t *testing.T) {
 	assert.Equal(t, "hit", w.Header().Get(proxyhandler.HeaderCache))
 	assert.Equal(t, "entry-old", w.Header().Get(proxyhandler.HeaderCacheEntryID))
 	assert.Equal(t, "0.9123", w.Header().Get(proxyhandler.HeaderCacheSimilarity))
+}
+
+func TestProxyHandler_Post_SharedResult_SetsSharedHeader(t *testing.T) {
+	tests := []struct {
+		name           string
+		res            model.CompletionResult
+		wantCache      string
+		wantSimilarity string
+	}{
+		{
+			name:      "exact follower of a miss",
+			res:       model.CompletionResult{CacheHit: false, EntryID: "entry-new", Shared: true},
+			wantCache: "miss",
+		},
+		{
+			name:           "semantic follower of a miss",
+			res:            model.CompletionResult{CacheHit: false, EntryID: "entry-new", Similarity: 0.8312, Shared: true},
+			wantCache:      "miss",
+			wantSimilarity: "0.8312",
+		},
+		{
+			name:           "follower of a hit",
+			res:            model.CompletionResult{CacheHit: true, EntryID: "entry-old", Similarity: 0.95, Shared: true},
+			wantCache:      "hit",
+			wantSimilarity: "0.9500",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := tt.res
+			res.Response = &dto.ChatCompletionResponse{Id: "r"}
+			h := proxyhandler.NewProxyHandler(&fakeProxyService{res: &res})
+
+			w := post(t, h, dto.ChatCompletionRequest{Messages: []dto.Message{{Role: "user", Content: "hi"}}})
+
+			require.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, tt.wantCache, w.Header().Get(proxyhandler.HeaderCache))
+			assert.Equal(t, "true", w.Header().Get(proxyhandler.HeaderCacheShared))
+			assert.Equal(t, tt.wantSimilarity, w.Header().Get(proxyhandler.HeaderCacheSimilarity))
+			assert.Equal(t, res.EntryID, w.Header().Get(proxyhandler.HeaderCacheEntryID))
+		})
+	}
 }
 
 func TestProxyHandler_Post_MissWithoutStoredEntry_NoEntryHeader(t *testing.T) {

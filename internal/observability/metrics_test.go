@@ -2,6 +2,7 @@ package observability_test
 
 import (
 	"encoding/json"
+	"sync"
 	"testing"
 	"time"
 
@@ -108,7 +109,7 @@ func TestSnapshot_JSONShape(t *testing.T) {
 	// проверяем, что ключи именно те, что ждёт фронт/потребитель
 	var asMap map[string]any
 	require.NoError(t, json.Unmarshal(raw, &asMap))
-	for _, k := range []string{"requests", "hits", "misses", "hit_rate", "hit_latency", "miss_latency", "evictions"} {
+	for _, k := range []string{"requests", "hits", "misses", "shared", "hit_rate", "hit_latency", "miss_latency", "shared_latency", "evictions", "concurrency"} {
 		_, ok := asMap[k]
 		assert.True(t, ok, "missing key %q in snapshot JSON", k)
 	}
@@ -117,7 +118,18 @@ func TestSnapshot_JSONShape(t *testing.T) {
 	assert.Contains(t, ev, "capacity")
 	assert.Contains(t, ev, "expired")
 
-	for _, lat := range []string{"hit_latency", "miss_latency"} {
+	conc, ok := asMap["concurrency"].(map[string]any)
+	require.True(t, ok, "concurrency must be a JSON object")
+	for _, k := range []string{"current_in_flight_requests", "peak_concurrency", "pending_cache_lookups",
+		"pending_embeddings", "singleflight", "embedding_batches", "embedding_avg_batch_size"} {
+		assert.Contains(t, conc, k)
+	}
+	sf, ok := conc["singleflight"].(map[string]any)
+	require.True(t, ok, "singleflight must be a JSON object")
+	assert.Contains(t, sf, "exact")
+	assert.Contains(t, sf, "semantic")
+
+	for _, lat := range []string{"hit_latency", "miss_latency", "shared_latency"} {
 		latMap, ok := asMap[lat].(map[string]any)
 		require.True(t, ok, "%q must be a JSON object", lat)
 		for _, k := range []string{"count", "p50_ms", "p95_ms", "p99_ms"} {
@@ -125,4 +137,96 @@ func TestSnapshot_JSONShape(t *testing.T) {
 			assert.True(t, ok, "missing key %q in %q", k, lat)
 		}
 	}
+}
+
+func TestMetrics_SharedRequestsCountedSeparately(t *testing.T) {
+	m := observability.NewMetrics()
+	m.RecordHit(10 * time.Millisecond)
+	m.RecordMiss(1500 * time.Millisecond)
+	m.RecordShared(1400 * time.Millisecond)
+	m.RecordShared(1450 * time.Millisecond)
+
+	s := m.Snapshot()
+	assert.Equal(t, int64(4), s.Requests)
+	assert.Equal(t, int64(2), s.Shared)
+	assert.InDelta(t, 0.25, s.HitRate, 1e-9, "общие ответы не считаются попаданиями")
+	assert.Equal(t, 2, s.SharedLatency.Count)
+	assert.InDelta(t, 1450.0, s.SharedLatency.P95Ms, 1e-9)
+}
+
+func TestMetrics_InFlightAndPeak(t *testing.T) {
+	m := observability.NewMetrics()
+	m.RequestStarted()
+	m.RequestStarted()
+	m.RequestStarted()
+	m.RequestFinished()
+	m.RequestFinished()
+	m.RequestStarted()
+
+	s := m.Snapshot().Concurrency
+	assert.Equal(t, int64(2), s.InFlight)
+	assert.Equal(t, int64(2), m.InFlight())
+	assert.Equal(t, int64(3), s.Peak, "пик не уменьшается после завершения запросов")
+}
+
+func TestMetrics_PeakUnderConcurrentStarts(t *testing.T) {
+	const n = 64
+	m := observability.NewMetrics()
+
+	var started, finished sync.WaitGroup
+	release := make(chan struct{})
+	started.Add(n)
+	finished.Add(n)
+	for range n {
+		go func() {
+			defer finished.Done()
+			m.RequestStarted()
+			started.Done()
+			<-release // все n запросов одновременно «в работе»
+			m.RequestFinished()
+		}()
+	}
+	started.Wait()
+	assert.Equal(t, int64(n), m.InFlight())
+	close(release)
+	finished.Wait()
+
+	s := m.Snapshot().Concurrency
+	assert.Equal(t, int64(0), s.InFlight)
+	assert.Equal(t, int64(n), s.Peak)
+}
+
+func TestMetrics_QueueGauges(t *testing.T) {
+	m := observability.NewMetrics()
+	m.AddPendingLookups(3)
+	m.AddPendingLookups(-1)
+	m.AddPendingEmbeddings(5)
+	m.AddPendingEmbeddings(-5)
+
+	s := m.Snapshot().Concurrency
+	assert.Equal(t, int64(2), s.PendingLookups)
+	assert.Equal(t, int64(0), s.PendingEmbeddings)
+}
+
+func TestMetrics_EmbeddingBatches(t *testing.T) {
+	m := observability.NewMetrics()
+	assert.Equal(t, 0.0, m.Snapshot().Concurrency.EmbeddingAvgBatch, "нет пакетов — нет деления на ноль")
+
+	m.RecordEmbeddingBatch(3)
+	m.RecordEmbeddingBatch(5)
+	s := m.Snapshot().Concurrency
+	assert.Equal(t, int64(2), s.EmbeddingBatches)
+	assert.InDelta(t, 4.0, s.EmbeddingAvgBatch, 1e-9)
+}
+
+func TestMetrics_CoalescedByKind(t *testing.T) {
+	m := observability.NewMetrics()
+	m.RecordCoalesced(observability.CoalescedExact)
+	m.RecordCoalesced(observability.CoalescedExact)
+	m.RecordCoalesced(observability.CoalescedSemantic)
+	m.RecordCoalesced("unknown")
+
+	s := m.Snapshot().Concurrency.Singleflight
+	assert.Equal(t, int64(2), s.Exact)
+	assert.Equal(t, int64(1), s.Semantic)
 }
