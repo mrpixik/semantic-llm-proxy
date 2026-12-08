@@ -51,6 +51,11 @@ type snapshot struct {
 	MissLatency latencyStats `json:"miss_latency"`
 }
 
+type clusterStat struct {
+	topic             string
+	total, hits, miss int
+}
+
 func main() {
 	baseURL := flag.String("url", "http://localhost:8080", "proxy base URL")
 	model := flag.String("model", "llama3.2", "LLM model name to forward")
@@ -70,11 +75,14 @@ func main() {
 
 	client := &http.Client{Timeout: 5 * time.Minute}
 	total := 0
+	clusterStats := make([]clusterStat, 0, len(qf.Clusters))
 
 	for _, c := range qf.Clusters {
 		fmt.Printf("\n=== cluster: %s ===\n", c.Topic)
+		cs := clusterStat{topic: c.Topic}
 		for i, q := range c.Queries {
 			total++
+			cs.total++
 			start := time.Now()
 			cacheStatus, err := sendChat(client, *baseURL, *model, q)
 			dur := time.Since(start)
@@ -82,8 +90,15 @@ func main() {
 				fmt.Printf("  [%d] ERROR: %v\n", i+1, err)
 				continue
 			}
+			switch cacheStatus {
+			case "hit":
+				cs.hits++
+			case "miss":
+				cs.miss++
+			}
 			fmt.Printf("  [%d] %-7s %6d ms  %q\n", i+1, "X-Cache:"+cacheStatus, dur.Milliseconds(), trunc(q, 60))
 		}
+		clusterStats = append(clusterStats, cs)
 	}
 
 	fmt.Printf("\nsent %d requests, fetching /stats...\n", total)
@@ -95,6 +110,22 @@ func main() {
 		os.Exit(1)
 	}
 	printReport(stats)
+	printPerCluster(clusterStats)
+}
+
+func printPerCluster(cs []clusterStat) {
+	fmt.Println()
+	fmt.Println("================ PER-CLUSTER BREAKDOWN =============")
+	fmt.Printf(" %-20s %5s %5s %7s %9s\n", "Cluster", "N", "hits", "misses", "hit_rate")
+	fmt.Println("----------------------------------------------------")
+	for _, c := range cs {
+		var rate float64
+		if c.total > 0 {
+			rate = float64(c.hits) / float64(c.total) * 100
+		}
+		fmt.Printf(" %-20s %5d %5d %7d %8.1f%%\n", c.topic, c.total, c.hits, c.miss, rate)
+	}
+	fmt.Println("====================================================")
 }
 
 func sendChat(client *http.Client, baseURL, model, prompt string) (string, error) {
