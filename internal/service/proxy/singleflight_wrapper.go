@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"strings"
 	"sync"
 	"time"
 
@@ -116,7 +115,7 @@ func flightKey(req *dto.ChatCompletionRequest) (string, bool) {
 	h := sha256.New()
 	h.Write([]byte(req.Model))
 	h.Write([]byte{0})
-	h.Write([]byte(strings.Join(strings.Fields(msg), " ")))
+	h.Write([]byte(normalizeText(msg)))
 	return hex.EncodeToString(h.Sum(nil)), true
 }
 

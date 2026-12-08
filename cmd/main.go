@@ -91,6 +91,7 @@ func main() {
 		slog.Int("embed_batch_size", cfg.Concurrency.EmbedBatchSize),
 		slog.Duration("embed_batch_wait", cfg.Concurrency.EmbedBatchWait),
 		slog.Int("lookup_workers", cfg.Concurrency.LookupWorkers),
+		slog.Int("embedding_cache_size", cfg.Embedding.CacheSize),
 	)
 
 	// Controller lay
@@ -127,11 +128,12 @@ func main() {
 // service — сервис прокси вместе с механизмами параллельной обработки, которые нужно
 // дождаться и закрыть при остановке.
 type service struct {
-	handler   completer            // то, что вызывает HTTP-обработчик
-	core      waiter               // proxyService: ждёт объединённые по близости вычисления
-	flights   waiter               // SingleflightService или nil
-	embedPool *proxy.EmbeddingPool // nil — без пула
-	workers   *proxy.CacheWorkers  // nil — без воркеров
+	handler   completer             // то, что вызывает HTTP-обработчик
+	core      waiter                // proxyService: ждёт объединённые по близости вычисления
+	flights   waiter                // SingleflightService или nil
+	embedPool *proxy.EmbeddingPool  // nil — без пула
+	embedLRU  *proxy.EmbeddingCache // nil — без кэша эмбеддингов
+	workers   *proxy.CacheWorkers   // nil — без воркеров
 }
 
 type waiter interface {
@@ -142,8 +144,9 @@ type completer interface {
 	Complete(ctx context.Context, req *dto.ChatCompletionRequest) (*model.CompletionResult, error)
 }
 
-// newService собирает сервис по конфигурации CONCURRENCY_*: пул эмбеддингов и воркеры поиска
+// newService собирает сервис по конфигурации: кэш эмбеддингов, пул эмбеддингов и воркеры поиска
 // подставляются вместо клиента модели и хранилища, single-flight оборачивает сервис целиком.
+// Кэш эмбеддингов стоит перед пулом: повторный текст не попадает даже в очередь пула.
 func newService(
 	cfg config.Config,
 	log logger.LoggerAdapter,
@@ -165,6 +168,10 @@ func newService(
 			Timeout:  cfg.Embedding.RequestTimeout,
 		})
 		emb = s.embedPool
+	}
+	if cfg.Embedding.CacheSize > 0 {
+		s.embedLRU = proxy.NewEmbeddingCache(emb, cfg.Embedding.CacheSize, metrics)
+		emb = s.embedLRU
 	}
 
 	lookup := store

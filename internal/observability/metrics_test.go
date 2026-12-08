@@ -109,7 +109,7 @@ func TestSnapshot_JSONShape(t *testing.T) {
 	// проверяем, что ключи именно те, что ждёт фронт/потребитель
 	var asMap map[string]any
 	require.NoError(t, json.Unmarshal(raw, &asMap))
-	for _, k := range []string{"requests", "hits", "misses", "shared", "hit_rate", "hit_latency", "miss_latency", "shared_latency", "evictions", "concurrency"} {
+	for _, k := range []string{"requests", "hits", "misses", "shared", "hit_rate", "hit_latency", "miss_latency", "shared_latency", "evictions", "concurrency", "embedding_cache"} {
 		_, ok := asMap[k]
 		assert.True(t, ok, "missing key %q in snapshot JSON", k)
 	}
@@ -128,6 +128,12 @@ func TestSnapshot_JSONShape(t *testing.T) {
 	require.True(t, ok, "singleflight must be a JSON object")
 	assert.Contains(t, sf, "exact")
 	assert.Contains(t, sf, "semantic")
+
+	ec, ok := asMap["embedding_cache"].(map[string]any)
+	require.True(t, ok, "embedding_cache must be a JSON object")
+	for _, k := range []string{"hits", "misses", "hit_rate"} {
+		assert.Contains(t, ec, k)
+	}
 
 	for _, lat := range []string{"hit_latency", "miss_latency", "shared_latency"} {
 		latMap, ok := asMap[lat].(map[string]any)
@@ -229,4 +235,19 @@ func TestMetrics_CoalescedByKind(t *testing.T) {
 	s := m.Snapshot().Concurrency.Singleflight
 	assert.Equal(t, int64(2), s.Exact)
 	assert.Equal(t, int64(1), s.Semantic)
+}
+
+func TestMetrics_EmbeddingCache(t *testing.T) {
+	m := observability.NewMetrics()
+	assert.Equal(t, 0.0, m.Snapshot().EmbeddingCache.HitRate, "нет обращений — нет деления на ноль")
+
+	m.RecordEmbeddingCache(false)
+	m.RecordEmbeddingCache(true)
+	m.RecordEmbeddingCache(true)
+	m.RecordEmbeddingCache(true)
+
+	s := m.Snapshot().EmbeddingCache
+	assert.Equal(t, int64(3), s.Hits)
+	assert.Equal(t, int64(1), s.Misses)
+	assert.InDelta(t, 0.75, s.HitRate, 1e-9)
 }

@@ -34,6 +34,10 @@ type Metrics struct {
 	embeddingBatches  atomic.Int64 // пакетов отправлено в модель эмбеддингов
 	embeddingTexts    atomic.Int64 // текстов в этих пакетах
 
+	// Кэш «точный текст → эмбеддинг».
+	embeddingCacheHits   atomic.Int64
+	embeddingCacheMisses atomic.Int64
+
 	mu              sync.Mutex
 	hitLatencies    []time.Duration
 	missLatencies   []time.Duration
@@ -85,6 +89,16 @@ func (m *Metrics) AddPendingEmbeddings(delta int) {
 func (m *Metrics) RecordEmbeddingBatch(size int) {
 	m.embeddingBatches.Add(1)
 	m.embeddingTexts.Add(int64(size))
+}
+
+// RecordEmbeddingCache учитывает обращение к кэшу эмбеддингов: hit — эмбеддинг текста
+// уже был в кэше и модель не вызывалась.
+func (m *Metrics) RecordEmbeddingCache(hit bool) {
+	if hit {
+		m.embeddingCacheHits.Add(1)
+	} else {
+		m.embeddingCacheMisses.Add(1)
+	}
 }
 
 // RecordCoalesced учитывает запрос, который не стал вычислять ответ сам, а присоединился
@@ -155,6 +169,12 @@ func (m *Metrics) Snapshot() Snapshot {
 		avgBatch = float64(m.embeddingTexts.Load()) / float64(batches)
 	}
 
+	ecHits, ecMisses := m.embeddingCacheHits.Load(), m.embeddingCacheMisses.Load()
+	var ecHitRate float64
+	if ecHits+ecMisses > 0 {
+		ecHitRate = float64(ecHits) / float64(ecHits+ecMisses)
+	}
+
 	return Snapshot{
 		Requests:      total,
 		Hits:          hits,
@@ -180,6 +200,11 @@ func (m *Metrics) Snapshot() Snapshot {
 			EmbeddingBatches:  batches,
 			EmbeddingAvgBatch: avgBatch,
 		},
+		EmbeddingCache: EmbeddingCacheStats{
+			Hits:    ecHits,
+			Misses:  ecMisses,
+			HitRate: ecHitRate,
+		},
 	}
 }
 
@@ -195,6 +220,15 @@ type Snapshot struct {
 	SharedLatency LatencyStats     `json:"shared_latency"`
 	Evictions     EvictionStats    `json:"evictions"`
 	Concurrency   ConcurrencyStats `json:"concurrency"`
+	// EmbeddingCache — кэш «точный текст → эмбеддинг»: при попадании модель не вызывается.
+	EmbeddingCache EmbeddingCacheStats `json:"embedding_cache"`
+}
+
+// EmbeddingCacheStats — обращения к кэшу эмбеддингов.
+type EmbeddingCacheStats struct {
+	Hits    int64   `json:"hits"`     // эмбеддинг взят из кэша
+	Misses  int64   `json:"misses"`   // эмбеддинг вычислила модель
+	HitRate float64 `json:"hit_rate"` // hits / (hits + misses)
 }
 
 // ConcurrencyStats — нагрузка на прокси и работа механизмов параллельной обработки.

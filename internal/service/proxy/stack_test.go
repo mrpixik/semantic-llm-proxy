@@ -89,11 +89,13 @@ func TestStack_ConcurrentParaphrasesCallLLMOncePerIntent(t *testing.T) {
 	emb := &stackEmbedder{}
 	pool := proxy.NewEmbeddingPool(emb, metrics, proxy.EmbeddingPoolConfig{Workers: 2, Queue: 256, MaxBatch: 16})
 	defer pool.Close()
+	// Кэш эмбеддингов меньше числа разных текстов (40), чтобы работало и вытеснение.
+	embCache := proxy.NewEmbeddingCache(pool, 24, metrics)
 	workers := proxy.NewCacheWorkers(memory.NewStore(0), metrics, 4, 256)
 	defer workers.Close()
 	llm := &stackLLM{calls: map[int]int{}}
 
-	core := proxy.NewProxyService(noopLogger{}, llm, pool, workers, metrics, 0.85, proxy.WithSemanticFlight(time.Minute))
+	core := proxy.NewProxyService(noopLogger{}, llm, embCache, workers, metrics, 0.85, proxy.WithSemanticFlight(time.Minute))
 	svc := proxy.NewSingleflightService(core, metrics, time.Minute)
 
 	type outcome struct {
@@ -143,7 +145,10 @@ func TestStack_ConcurrentParaphrasesCallLLMOncePerIntent(t *testing.T) {
 	assert.Equal(t, int64(0), s.Concurrency.PendingEmbeddings)
 	assert.Equal(t, int64(0), s.Concurrency.PendingLookups)
 	assert.Positive(t, s.Concurrency.EmbeddingBatches)
-	t.Logf("hits %d, shared %d, followers exact %d / semantic %d, embedding batches %d (avg %.2f)",
+	assert.Positive(t, s.EmbeddingCache.Hits, "repeated texts are served by the embedding cache")
+	assert.Equal(t, s.EmbeddingCache.Misses, int64(s.Concurrency.EmbeddingAvgBatch*float64(s.Concurrency.EmbeddingBatches)+0.5),
+		"every embedding cache miss and only a miss reaches the pool")
+	t.Logf("hits %d, shared %d, followers exact %d / semantic %d, embedding cache %d/%d, batches %d (avg %.2f)",
 		s.Hits, s.Shared, s.Concurrency.Singleflight.Exact, s.Concurrency.Singleflight.Semantic,
-		s.Concurrency.EmbeddingBatches, s.Concurrency.EmbeddingAvgBatch)
+		s.EmbeddingCache.Hits, s.EmbeddingCache.Misses, s.Concurrency.EmbeddingBatches, s.Concurrency.EmbeddingAvgBatch)
 }

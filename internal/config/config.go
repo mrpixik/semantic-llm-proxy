@@ -54,6 +54,9 @@ type Embedding struct {
 	Model          string        `env:"MODEL" envDefault:"nomic-embed-text"`
 	Dim            int           `env:"DIM" envDefault:"768"`
 	RequestTimeout time.Duration `env:"REQUEST_TIMEOUT" envDefault:"10s"`
+	// CacheSize — сколько текстов помнит кэш «точный текст → эмбеддинг»: повторный текст
+	// не вычисляется моделью. 4096 векторов размерности 768 занимают около 13 МБ. 0 — без кэша.
+	CacheSize int `env:"CACHE_SIZE" envDefault:"4096"`
 }
 
 type Cache struct {
@@ -190,6 +193,7 @@ func (c Config) Validate() error {
 	}
 	for name, v := range map[string]int{
 		"HTTP_MAX_CONNECTIONS":         c.HTTP.MaxConnections,
+		"EMBEDDING_CACHE_SIZE":         c.Embedding.CacheSize,
 		"QDRANT_TOUCH_QUEUE":           c.Qdrant.TouchQueue,
 		"CONCURRENCY_LOOKUP_WORKERS":   c.Concurrency.LookupWorkers,
 		"CONCURRENCY_LOOKUP_QUEUE":     c.Concurrency.LookupQueue,

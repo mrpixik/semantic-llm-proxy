@@ -120,6 +120,7 @@ func TestDefaults(t *testing.T) {
 	assert.Equal(t, 120*time.Second, c.HTTP.WriteTimeout, "must exceed the LLM timeout")
 	assert.Equal(t, 60*time.Second, c.HTTP.ShutdownTimeout, "long enough for an in-flight LLM call")
 	assert.Equal(t, 1024, c.Qdrant.TouchQueue)
+	assert.Equal(t, 4096, c.Embedding.CacheSize)
 	assert.Equal(t, config.Concurrency{
 		Singleflight:   true,
 		SemanticFlight: true,
@@ -152,6 +153,7 @@ func TestValidate_ConcurrencyValues(t *testing.T) {
 		want   string
 	}{
 		{"negative connections", func(c *config.Config) { c.HTTP.MaxConnections = -1 }, "HTTP_MAX_CONNECTIONS"},
+		{"negative embedding cache", func(c *config.Config) { c.Embedding.CacheSize = -1 }, "EMBEDDING_CACHE_SIZE"},
 		{"negative touch queue", func(c *config.Config) { c.Qdrant.TouchQueue = -1 }, "QDRANT_TOUCH_QUEUE"},
 		{"negative lookup workers", func(c *config.Config) { c.Concurrency.LookupWorkers = -2 }, "CONCURRENCY_LOOKUP_WORKERS"},
 		{"negative embed queue", func(c *config.Config) { c.Concurrency.EmbedQueue = -1 }, "CONCURRENCY_EMBED_QUEUE"},
