@@ -40,6 +40,7 @@ type latencyStats struct {
 	Count int     `json:"count"`
 	P50Ms float64 `json:"p50_ms"`
 	P95Ms float64 `json:"p95_ms"`
+	P99Ms float64 `json:"p99_ms"`
 }
 
 type snapshot struct {
@@ -172,10 +173,10 @@ func printReport(s snapshot) {
 	fmt.Printf(" Cache misses:    %d\n", s.Misses)
 	fmt.Printf(" Hit rate:        %.1f%%\n", s.HitRate*100)
 	fmt.Println("----------------------------------------------------")
-	fmt.Printf(" HIT  latency  (n=%d): p50=%.1f ms  p95=%.1f ms\n",
-		s.HitLatency.Count, s.HitLatency.P50Ms, s.HitLatency.P95Ms)
-	fmt.Printf(" MISS latency  (n=%d): p50=%.1f ms  p95=%.1f ms\n",
-		s.MissLatency.Count, s.MissLatency.P50Ms, s.MissLatency.P95Ms)
+	fmt.Printf(" HIT  latency  (n=%d): p50=%.1f ms  p95=%.1f ms  p99=%.1f ms\n",
+		s.HitLatency.Count, s.HitLatency.P50Ms, s.HitLatency.P95Ms, s.HitLatency.P99Ms)
+	fmt.Printf(" MISS latency  (n=%d): p50=%.1f ms  p95=%.1f ms  p99=%.1f ms\n",
+		s.MissLatency.Count, s.MissLatency.P50Ms, s.MissLatency.P95Ms, s.MissLatency.P99Ms)
 	fmt.Println("====================================================")
 }
 

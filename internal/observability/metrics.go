@@ -77,6 +77,7 @@ type LatencyStats struct {
 	Count int     `json:"count"`
 	P50Ms float64 `json:"p50_ms"`
 	P95Ms float64 `json:"p95_ms"`
+	P99Ms float64 `json:"p99_ms"`
 }
 
 func latencyStats(samples []time.Duration) LatencyStats {
@@ -88,6 +89,7 @@ func latencyStats(samples []time.Duration) LatencyStats {
 		Count: len(samples),
 		P50Ms: percentileMs(samples, 50),
 		P95Ms: percentileMs(samples, 95),
+		P99Ms: percentileMs(samples, 99),
 	}
 }
 

@@ -49,6 +49,22 @@ func TestMetrics_PercentilesOnKnownData(t *testing.T) {
 	assert.InDelta(t, 50.0, s.HitLatency.P50Ms, 0.001)
 	// p95 = ceil(0.95*10)-1 = 9 → 100 ms
 	assert.InDelta(t, 100.0, s.HitLatency.P95Ms, 0.001)
+	// p99 = ceil(0.99*10)-1 = 9 → 100 ms
+	assert.InDelta(t, 100.0, s.HitLatency.P99Ms, 0.001)
+}
+
+func TestMetrics_P99DiffersFromP95OnLargeSample(t *testing.T) {
+	m := observability.NewMetrics()
+	// 100 точек: 1, 2, ..., 100 ms — на такой выборке p95 и p99 различимы
+	for i := 1; i <= 100; i++ {
+		m.RecordMiss(time.Duration(i) * time.Millisecond)
+	}
+	s := m.Snapshot()
+
+	assert.Equal(t, 100, s.MissLatency.Count)
+	assert.InDelta(t, 50.0, s.MissLatency.P50Ms, 0.001)
+	assert.InDelta(t, 95.0, s.MissLatency.P95Ms, 0.001)
+	assert.InDelta(t, 99.0, s.MissLatency.P99Ms, 0.001)
 }
 
 func TestMetrics_HitRateZeroWhenNoRequests(t *testing.T) {
@@ -83,5 +99,14 @@ func TestSnapshot_JSONShape(t *testing.T) {
 	for _, k := range []string{"requests", "hits", "misses", "hit_rate", "hit_latency", "miss_latency"} {
 		_, ok := asMap[k]
 		assert.True(t, ok, "missing key %q in snapshot JSON", k)
+	}
+
+	for _, lat := range []string{"hit_latency", "miss_latency"} {
+		latMap, ok := asMap[lat].(map[string]any)
+		require.True(t, ok, "%q must be a JSON object", lat)
+		for _, k := range []string{"count", "p50_ms", "p95_ms", "p99_ms"} {
+			_, ok := latMap[k]
+			assert.True(t, ok, "missing key %q in %q", k, lat)
+		}
 	}
 }

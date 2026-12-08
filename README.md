@@ -33,7 +33,7 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 ## Эндпоинты
 
 - `POST /v1/chat/completions` — OpenAI-совместимый chat. Ответ содержит хедер `X-Cache: hit|miss`.
-- `GET  /stats` — счётчики (requests, hits, misses, hit_rate) и латентности (p50, p95) отдельно по hit/miss.
+- `GET  /stats` — счётчики (requests, hits, misses, hit_rate) и латентности (p50, p95, p99) отдельно по hit/miss.
 - `GET  /ping`, `HEAD /healthcheck`.
 
 ## Бенчмарк семантического кэша
