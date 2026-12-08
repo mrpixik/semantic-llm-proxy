@@ -3,6 +3,7 @@ package qdrant
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -51,6 +52,13 @@ type fakeClient struct {
 
 	payloads   []*qc.SetPayloadPoints
 	payloadErr error
+
+	// UpdateBatch вызывает фоновый воркер, поэтому его поля защищены мьютексом.
+	batchMu      sync.Mutex
+	batches      []*qc.UpdateBatchPoints
+	batchErr     error
+	batchGate    chan struct{} // если задан, UpdateBatch ждёт его закрытия
+	batchEntered chan struct{} // если задан, UpdateBatch сообщает в него о начале вызова
 
 	scrolls     []*qc.ScrollPoints
 	scrollResp  []*qc.RetrievedPoint
@@ -114,6 +122,35 @@ func (f *fakeClient) Query(ctx context.Context, r *qc.QueryPoints) ([]*qc.Scored
 func (f *fakeClient) SetPayload(_ context.Context, r *qc.SetPayloadPoints) (*qc.UpdateResult, error) {
 	f.payloads = append(f.payloads, r)
 	return &qc.UpdateResult{}, f.payloadErr
+}
+
+func (f *fakeClient) UpdateBatch(_ context.Context, r *qc.UpdateBatchPoints) ([]*qc.UpdateResult, error) {
+	if f.batchEntered != nil {
+		select {
+		case f.batchEntered <- struct{}{}:
+		default:
+		}
+	}
+	if f.batchGate != nil {
+		<-f.batchGate
+	}
+	f.batchMu.Lock()
+	defer f.batchMu.Unlock()
+	f.batches = append(f.batches, r)
+	return nil, f.batchErr
+}
+
+// appliedTouches — все операции SetPayload из пакетных запросов воркера, по порядку.
+func (f *fakeClient) appliedTouches() []*qc.PointsUpdateOperation_SetPayload {
+	f.batchMu.Lock()
+	defer f.batchMu.Unlock()
+	var out []*qc.PointsUpdateOperation_SetPayload
+	for _, b := range f.batches {
+		for _, op := range b.GetOperations() {
+			out = append(out, op.GetSetPayload())
+		}
+	}
+	return out
 }
 
 func (f *fakeClient) Scroll(_ context.Context, r *qc.ScrollPoints) ([]*qc.RetrievedPoint, error) {
@@ -622,4 +659,155 @@ func TestClose(t *testing.T) {
 	s := newTestStore(t, f)
 	require.NoError(t, s.Close())
 	assert.True(t, f.closed)
+}
+
+// ---- фоновое обновление статистики обращений ----
+
+func withTouchQueue(n int) func(*Config) {
+	return func(c *Config) { c.TouchQueue = n }
+}
+
+func TestLookup_AsyncTouch_AppliedInBackground(t *testing.T) {
+	f := &fakeClient{echo: true}
+	s := newTestStore(t, f, withEviction(eviction.Hybrid, time.Hour, 0), withTouchQueue(16))
+	defer s.Close()
+	want := sampleEntry()
+	require.NoError(t, s.Store(ctx, want))
+
+	match, hit, err := s.Lookup(ctx, want.Embedding, 0.75)
+	require.NoError(t, err)
+	require.True(t, hit)
+	assert.Equal(t, int64(1), match.Entry.AccessCount, "the caller sees the updated counter at once")
+	assert.Empty(t, f.payloads, "no synchronous SetPayload on the hit path")
+
+	require.NoError(t, s.Flush(ctx))
+	f.batchMu.Lock()
+	require.Len(t, f.batches, 1)
+	assert.True(t, f.batches[0].GetWait(), "background updates wait for application so Flush is meaningful")
+	assert.Equal(t, "semantic_cache", f.batches[0].GetCollectionName())
+	f.batchMu.Unlock()
+
+	ops := f.appliedTouches()
+	require.Len(t, ops, 1)
+	assert.Equal(t, testUUID, ops[0].GetPointsSelector().GetPoints().GetIds()[0].GetUuid())
+	assert.Equal(t, fixed.UnixMilli(), ops[0].GetPayload()[fieldLastAccessAt].GetIntegerValue())
+	assert.Equal(t, int64(1), ops[0].GetPayload()[fieldAccessCount].GetIntegerValue())
+	wantKey := eviction.HybridKey(want.CreatedAt, fixed, 1, time.Hour, eviction.Weights{TTL: 0.25, LRU: 0.25, LFU: 0.5})
+	assert.InDelta(t, wantKey, ops[0].GetPayload()[fieldEvictKey].GetDoubleValue(), 1e-6)
+}
+
+func TestMergeTouches_CombinesHitsOnSameEntry(t *testing.T) {
+	t0 := fixed
+	entry := func(id string, count int64, at time.Time) touchOp {
+		return touchOp{entry: model.CacheEntry{ID: id, CreatedAt: t0.Add(-time.Hour), LastAccessAt: at, AccessCount: count}}
+	}
+	ops := []touchOp{
+		entry("a", 5, t0.Add(1*time.Second)), // прочитал 4
+		entry("b", 1, t0.Add(2*time.Second)),
+		entry("a", 5, t0.Add(4*time.Second)), // тоже прочитал 4: обновление выше ещё не применено
+		{flushed: make(chan struct{})},
+		entry("a", 6, t0.Add(3*time.Second)), // прочитал 5 (после предыдущего пакета)
+	}
+
+	got := mergeTouches(ops)
+
+	require.Len(t, got, 2)
+	assert.Equal(t, "a", got[0].ID, "order of first appearance is kept")
+	assert.Equal(t, int64(5+3), got[0].AccessCount, "max value read (5) plus three hits")
+	assert.True(t, t0.Add(4*time.Second).Equal(got[0].LastAccessAt), "latest access time wins")
+	assert.Equal(t, "b", got[1].ID)
+	assert.Equal(t, int64(1), got[1].AccessCount)
+}
+
+func TestTouch_DroppedWhenQueueIsFull(t *testing.T) {
+	f := &fakeClient{echo: true, batchGate: make(chan struct{}), batchEntered: make(chan struct{}, 1)}
+	s := newTestStore(t, f, withTouchQueue(2))
+	require.NoError(t, s.Store(ctx, sampleEntry()))
+
+	lookup := func() {
+		t.Helper()
+		_, hit, err := s.Lookup(ctx, sampleEntry().Embedding, 0.75)
+		require.NoError(t, err)
+		require.True(t, hit, "a full queue never blocks or fails the hit")
+	}
+
+	lookup()
+	<-f.batchEntered // воркер забрал первое обновление и застрял в UpdateBatch
+	for range 9 {
+		lookup() // два обновления заполняют очередь, семь отбрасываются
+	}
+	assert.Equal(t, int64(7), s.TouchesDropped())
+
+	close(f.batchGate)
+	require.NoError(t, s.Close())
+
+	// Фейк отдаёт запись со счётчиком 0, поэтому каждый пакет пишет число своих попаданий.
+	var applied int64
+	for _, op := range f.appliedTouches() {
+		applied += op.GetPayload()[fieldAccessCount].GetIntegerValue()
+	}
+	assert.Equal(t, int64(3), applied, "every update is either applied or dropped")
+}
+
+func TestTouch_CloseAppliesQueuedUpdates(t *testing.T) {
+	f := &fakeClient{echo: true, batchGate: make(chan struct{})}
+	s := newTestStore(t, f, withTouchQueue(64))
+	require.NoError(t, s.Store(ctx, sampleEntry()))
+
+	const hits = 5
+	for range hits {
+		_, _, err := s.Lookup(ctx, sampleEntry().Embedding, 0.75)
+		require.NoError(t, err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	close(f.batchGate)
+	require.NoError(t, <-closed)
+
+	// Фейк всегда отдаёт исходную запись со счётчиком 0, поэтому каждый пакет пишет
+	// число своих попаданий; в сумме — все попадания.
+	var total int64
+	for _, op := range f.appliedTouches() {
+		total += op.GetPayload()[fieldAccessCount].GetIntegerValue()
+	}
+	assert.Equal(t, int64(hits), total, "every queued update is applied before the client closes")
+	assert.True(t, f.closed)
+
+	require.NoError(t, s.Flush(ctx), "Flush after Close has nothing to wait for")
+	_, hit, err := s.Lookup(ctx, sampleEntry().Embedding, 0.75)
+	require.NoError(t, err)
+	assert.True(t, hit, "lookups after Close still work; their updates are discarded")
+}
+
+func TestFlush_RespectsContext(t *testing.T) {
+	f := &fakeClient{echo: true, batchGate: make(chan struct{})}
+	s := newTestStore(t, f, withTouchQueue(4))
+	require.NoError(t, s.Store(ctx, sampleEntry()))
+	_, _, err := s.Lookup(ctx, sampleEntry().Embedding, 0.75)
+	require.NoError(t, err)
+
+	short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, s.Flush(short), context.DeadlineExceeded)
+
+	close(f.batchGate)
+	require.NoError(t, s.Flush(ctx))
+	require.NoError(t, s.Close())
+}
+
+func TestTouch_BatchErrorIsNotFatal(t *testing.T) {
+	f := &fakeClient{echo: true, batchErr: errors.New("timeout")}
+	s := newTestStore(t, f, withTouchQueue(4))
+	require.NoError(t, s.Store(ctx, sampleEntry()))
+
+	_, hit, err := s.Lookup(ctx, sampleEntry().Embedding, 0.75)
+	require.NoError(t, err)
+	assert.True(t, hit)
+	require.NoError(t, s.Flush(ctx), "Flush completes even when the update failed")
+	require.NoError(t, s.Close())
+}
+
+func TestNew_RejectsNegativeTouchQueue(t *testing.T) {
+	_, err := newWithClient(ctx, &fakeClient{}, Config{Collection: "c", VectorSize: 4, TouchQueue: -1}, noopLogger{})
+	require.Error(t, err)
 }

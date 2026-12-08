@@ -198,13 +198,16 @@ type testClock struct{ t time.Time }
 
 func (c *testClock) now() time.Time { return c.t }
 
-func newEvictionStore(t *testing.T, policy string, ttl time.Duration, maxEntries int, clk *testClock, rec eviction.Recorder) (*qdrantcache.Store, qdrantcache.Config) {
+func newEvictionStore(t *testing.T, policy string, ttl time.Duration, maxEntries int, clk *testClock, rec eviction.Recorder, touchQueue ...int) (*qdrantcache.Store, qdrantcache.Config) {
 	t.Helper()
 	cfg := integrationConfig(t)
 	cfg.MaxEntries = maxEntries
 	cfg.Eviction = eviction.Config{Policy: policy, TTL: ttl, Weights: eviction.Weights{TTL: 0.25, LRU: 0.25, LFU: 0.5}}
 	cfg.Now = clk.now
 	cfg.Recorder = rec
+	if len(touchQueue) > 0 {
+		cfg.TouchQueue = touchQueue[0]
+	}
 
 	s, err := qdrantcache.New(context.Background(), cfg, noopLogger{})
 	require.NoError(t, err)
@@ -231,64 +234,89 @@ func (r *countingRecorder) RecordEviction(reason string, n int) {
 	r.byReason[reason] += n
 }
 
+// touchModes — статистика обращений пишется синхронно при поиске или фоновым воркером.
+// В фоновом режиме перед выбором жертвы вызывается Flush, чтобы обновления были применены.
+var touchModes = []struct {
+	name  string
+	queue int
+}{
+	{"sync", 0},
+	{"async", 16},
+}
+
+func flushIfAsync(t *testing.T, s *qdrantcache.Store) {
+	t.Helper()
+	require.NoError(t, s.Flush(context.Background()))
+}
+
 func TestIntegration_LRUEvictsLeastRecentlyUsed(t *testing.T) {
-	ctx := context.Background()
-	t0 := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
-	clk := &testClock{t: t0}
-	rec := &countingRecorder{}
-	s, _ := newEvictionStore(t, eviction.LRU, 0, 3, clk, rec)
+	for _, mode := range touchModes {
+		t.Run(mode.name, func(t *testing.T) {
+			ctx := context.Background()
+			t0 := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+			clk := &testClock{t: t0}
+			rec := &countingRecorder{}
+			s, _ := newEvictionStore(t, eviction.LRU, 0, 3, clk, rec, mode.queue)
 
-	a := entryAt([]float32{1, 0, 0, 0}, "a", t0)
-	b := entryAt([]float32{0, 1, 0, 0}, "b", t0.Add(time.Second))
-	c := entryAt([]float32{0, 0, 1, 0}, "c", t0.Add(2*time.Second))
-	for _, e := range []model.CacheEntry{a, b, c} {
-		require.NoError(t, s.Store(ctx, e))
+			a := entryAt([]float32{1, 0, 0, 0}, "a", t0)
+			b := entryAt([]float32{0, 1, 0, 0}, "b", t0.Add(time.Second))
+			c := entryAt([]float32{0, 0, 1, 0}, "c", t0.Add(2*time.Second))
+			for _, e := range []model.CacheEntry{a, b, c} {
+				require.NoError(t, s.Store(ctx, e))
+			}
+
+			clk.t = t0.Add(3 * time.Second)
+			_, hit, err := s.Lookup(ctx, a.Embedding, 0.99) // a становится самой свежей
+			require.NoError(t, err)
+			require.True(t, hit)
+			flushIfAsync(t, s)
+
+			clk.t = t0.Add(4 * time.Second)
+			require.NoError(t, s.Store(ctx, entryAt([]float32{0, 0, 0, 1}, "d", clk.t)))
+
+			n, err := s.Len(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, int64(3), n, "collection must shrink back to MaxEntries")
+
+			_, hitB, _ := s.Lookup(ctx, b.Embedding, 0.99)
+			_, hitA, _ := s.Lookup(ctx, a.Embedding, 0.99)
+			assert.False(t, hitB, "b was least recently used and must be evicted")
+			assert.True(t, hitA, "a was touched and must survive")
+			assert.Equal(t, 1, rec.byReason[eviction.ReasonCapacity])
+		})
 	}
-
-	clk.t = t0.Add(3 * time.Second)
-	_, hit, err := s.Lookup(ctx, a.Embedding, 0.99) // a становится самой свежей
-	require.NoError(t, err)
-	require.True(t, hit)
-
-	clk.t = t0.Add(4 * time.Second)
-	require.NoError(t, s.Store(ctx, entryAt([]float32{0, 0, 0, 1}, "d", clk.t)))
-
-	n, err := s.Len(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, int64(3), n, "collection must shrink back to MaxEntries")
-
-	_, hitB, _ := s.Lookup(ctx, b.Embedding, 0.99)
-	_, hitA, _ := s.Lookup(ctx, a.Embedding, 0.99)
-	assert.False(t, hitB, "b was least recently used and must be evicted")
-	assert.True(t, hitA, "a was touched and must survive")
-	assert.Equal(t, 1, rec.byReason[eviction.ReasonCapacity])
 }
 
 func TestIntegration_HybridKeepsFrequentEntry(t *testing.T) {
-	ctx := context.Background()
-	t0 := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
-	clk := &testClock{t: t0}
-	s, _ := newEvictionStore(t, eviction.Hybrid, time.Hour, 2, clk, nil)
+	for _, mode := range touchModes {
+		t.Run(mode.name, func(t *testing.T) {
+			ctx := context.Background()
+			t0 := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+			clk := &testClock{t: t0}
+			s, _ := newEvictionStore(t, eviction.Hybrid, time.Hour, 2, clk, nil, mode.queue)
 
-	popular := entryAt([]float32{1, 0, 0, 0}, "popular", t0)
-	rare := entryAt([]float32{0, 1, 0, 0}, "rare", t0.Add(time.Second))
-	require.NoError(t, s.Store(ctx, popular))
-	require.NoError(t, s.Store(ctx, rare))
+			popular := entryAt([]float32{1, 0, 0, 0}, "popular", t0)
+			rare := entryAt([]float32{0, 1, 0, 0}, "rare", t0.Add(time.Second))
+			require.NoError(t, s.Store(ctx, popular))
+			require.NoError(t, s.Store(ctx, rare))
 
-	for i := 1; i <= 5; i++ {
-		clk.t = t0.Add(time.Duration(1+i) * time.Second)
-		_, hit, err := s.Lookup(ctx, popular.Embedding, 0.99)
-		require.NoError(t, err)
-		require.True(t, hit)
+			for i := 1; i <= 5; i++ {
+				clk.t = t0.Add(time.Duration(1+i) * time.Second)
+				_, hit, err := s.Lookup(ctx, popular.Embedding, 0.99)
+				require.NoError(t, err)
+				require.True(t, hit)
+			}
+			flushIfAsync(t, s)
+
+			clk.t = t0.Add(10 * time.Second)
+			require.NoError(t, s.Store(ctx, entryAt([]float32{0, 0, 1, 0}, "new", clk.t)))
+
+			_, hitPopular, _ := s.Lookup(ctx, popular.Embedding, 0.99)
+			_, hitRare, _ := s.Lookup(ctx, rare.Embedding, 0.99)
+			assert.True(t, hitPopular, "frequently used entry must survive under hybrid")
+			assert.False(t, hitRare, "entry without hits has the highest eviction score")
+		})
 	}
-
-	clk.t = t0.Add(10 * time.Second)
-	require.NoError(t, s.Store(ctx, entryAt([]float32{0, 0, 1, 0}, "new", clk.t)))
-
-	_, hitPopular, _ := s.Lookup(ctx, popular.Embedding, 0.99)
-	_, hitRare, _ := s.Lookup(ctx, rare.Embedding, 0.99)
-	assert.True(t, hitPopular, "frequently used entry must survive under hybrid")
-	assert.False(t, hitRare, "entry without hits has the highest eviction score")
 }
 
 func TestIntegration_TTLExpiredEntriesAreSkippedAndPurged(t *testing.T) {

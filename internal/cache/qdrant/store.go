@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	qc "github.com/qdrant/go-client/qdrant"
@@ -67,6 +68,10 @@ type Config struct {
 	Eviction   eviction.Config   // политика вытеснения; пустая — FIFO
 	Recorder   eviction.Recorder // получатель метрик вытеснения; может быть nil
 	Now        func() time.Time  // часы; по умолчанию time.Now
+
+	// TouchQueue — ёмкость очереди фонового обновления статистики обращений (touch.go).
+	// 0 — обновлять синхронно во время поиска.
+	TouchQueue int
 }
 
 // client — подмножество методов *qc.Client, которое использует хранилище.
@@ -80,6 +85,7 @@ type client interface {
 	Upsert(ctx context.Context, request *qc.UpsertPoints) (*qc.UpdateResult, error)
 	Query(ctx context.Context, request *qc.QueryPoints) ([]*qc.ScoredPoint, error)
 	SetPayload(ctx context.Context, request *qc.SetPayloadPoints) (*qc.UpdateResult, error)
+	UpdateBatch(ctx context.Context, request *qc.UpdateBatchPoints) ([]*qc.UpdateResult, error)
 	Scroll(ctx context.Context, request *qc.ScrollPoints) ([]*qc.RetrievedPoint, error)
 	Delete(ctx context.Context, request *qc.DeletePoints) (*qc.UpdateResult, error)
 	Count(ctx context.Context, request *qc.CountPoints) (uint64, error)
@@ -98,6 +104,14 @@ type Store struct {
 	recorder   eviction.Recorder
 	now        func() time.Time
 	evictMu    sync.Mutex // сериализует проверку и вытеснение при переполнении
+
+	// Фоновое обновление статистики обращений (touch.go); touches == nil — синхронное.
+	touches        chan touchOp
+	touchDone      chan struct{}
+	touchWG        sync.WaitGroup
+	touchMu        sync.RWMutex // упорядочивает постановку обновлений и закрытие очереди
+	touchClosed    bool
+	touchesDropped atomic.Int64
 }
 
 // New подключается к Qdrant и готовит коллекцию: создаёт её, если её нет,
@@ -129,6 +143,9 @@ func newWithClient(ctx context.Context, c client, cfg Config, log logger.LoggerA
 	}
 	if cfg.MaxEntries < 0 {
 		return nil, fmt.Errorf("max entries must not be negative, got %d", cfg.MaxEntries)
+	}
+	if cfg.TouchQueue < 0 {
+		return nil, fmt.Errorf("touch queue must not be negative, got %d", cfg.TouchQueue)
 	}
 	if cfg.Eviction.Policy == "" {
 		cfg.Eviction.Policy = eviction.FIFO
@@ -171,12 +188,20 @@ func newWithClient(ctx context.Context, c client, cfg Config, log logger.LoggerA
 		return nil, fmt.Errorf("count points in %q: %w", s.collection, err)
 	}
 
+	if cfg.TouchQueue > 0 {
+		s.touches = make(chan touchOp, cfg.TouchQueue)
+		s.touchDone = make(chan struct{})
+		s.touchWG.Add(1)
+		go s.touchWorker()
+	}
+
 	s.log.Info("qdrant cache ready",
 		slog.String("server_version", health.GetVersion()),
 		slog.String("collection", s.collection),
 		slog.Uint64("points", points),
 		slog.String("eviction_policy", s.eviction.Policy),
 		slog.Int("max_entries", s.maxEntries),
+		slog.Bool("async_access_stats", s.touches != nil),
 	)
 	return s, nil
 }
@@ -247,8 +272,8 @@ func (s *Store) ensureIndexes(ctx context.Context, indexed map[string]bool) erro
 }
 
 // Lookup ищет ближайшую неистёкшую запись со сходством не ниже threshold.
-// При попадании обновляет время обращения и счётчик в payload (без ожидания применения:
-// ответ клиенту от этого не зависит). Embedding в найденной записи не заполняется.
+// При попадании обновляет время обращения и счётчик в payload: в фоне (Config.TouchQueue > 0)
+// или сразу, не дожидаясь применения. Embedding в найденной записи не заполняется.
 func (s *Store) Lookup(ctx context.Context, embedding []float32, threshold float32) (model.CacheMatch, bool, error) {
 	now := s.now()
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
@@ -283,7 +308,9 @@ func (s *Store) Lookup(ctx context.Context, embedding []float32, threshold float
 
 	entry.AccessCount++
 	entry.LastAccessAt = now
-	if err := s.touch(ctx, entry); err != nil {
+	if s.touches != nil {
+		s.enqueueTouch(entry)
+	} else if err := s.touch(ctx, entry); err != nil {
 		s.log.Warn("qdrant: access stats not updated", slog.String("id", id), slog.String("err", err.Error()))
 	}
 
@@ -294,20 +321,16 @@ func (s *Store) Lookup(ctx context.Context, embedding []float32, threshold float
 	return model.CacheMatch{Entry: entry, Similarity: best.GetScore()}, true, nil
 }
 
-// touch записывает в payload новые время обращения, счётчик и ключ вытеснения.
+// touch синхронно записывает в payload новые время обращения, счётчик и ключ вытеснения.
 // Счётчик обновляется без блокировки (прочитать → прибавить → записать), поэтому при
 // одновременных попаданиях в одну запись часть инкрементов теряется. Для выбора жертвы
-// такая точность достаточна.
+// такая точность достаточна; фоновый режим (touch.go) теряет их меньше.
 func (s *Store) touch(ctx context.Context, e model.CacheEntry) error {
 	_, err := s.client.SetPayload(ctx, &qc.SetPayloadPoints{
 		CollectionName: s.collection,
 		Wait:           qc.PtrOf(false),
 		PointsSelector: qc.NewPointsSelector(qc.NewIDUUID(e.ID)),
-		Payload: map[string]*qc.Value{
-			fieldLastAccessAt: qc.NewValueInt(e.LastAccessAt.UnixMilli()),
-			fieldAccessCount:  qc.NewValueInt(e.AccessCount),
-			fieldEvictKey:     qc.NewValueDouble(s.evictKey(e)),
-		},
+		Payload:        s.touchPayload(e),
 	})
 	return err
 }
@@ -533,8 +556,9 @@ func (s *Store) Ping(ctx context.Context) error {
 	return nil
 }
 
-// Close закрывает соединения с Qdrant.
+// Close применяет накопленные обновления статистики и закрывает соединения с Qdrant.
 func (s *Store) Close() error {
+	s.closeTouches()
 	return s.client.Close()
 }
 
