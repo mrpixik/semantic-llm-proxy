@@ -1,10 +1,11 @@
-package memory
+// Package vecmath — операции над векторами эмбеддингов.
+package vecmath
 
 import "math"
 
-// cosineSimilarity вычисляет косинусное сходство двух векторов одинаковой размерности.
+// Cosine вычисляет косинусное сходство двух векторов одинаковой размерности.
 // Возвращает 0 если один из векторов нулевой или длины не совпадают.
-func cosineSimilarity(a, b []float32) float32 {
+func Cosine(a, b []float32) float32 {
 	if len(a) == 0 || len(a) != len(b) {
 		return 0
 	}

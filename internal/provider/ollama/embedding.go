@@ -14,7 +14,7 @@ import (
 
 type embeddingRequest struct {
 	Model string `json:"model"`
-	Input string `json:"input"`
+	Input any    `json:"input"` // строка или массив строк (пакетный запрос)
 }
 
 type embeddingResponse struct {
@@ -41,7 +41,50 @@ func NewEmbeddingClient(baseURL, model string, requestTimeout time.Duration) *Em
 }
 
 func (c *EmbeddingClient) Embed(ctx context.Context, text string) ([]float32, error) {
-	body, err := json.Marshal(embeddingRequest{Model: c.model, Input: text})
+	data, err := c.post(ctx, text)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 || len(data[0].Embedding) == 0 {
+		return nil, service.ErrEmbeddingEmpty
+	}
+	return data[0].Embedding, nil
+}
+
+// EmbedBatch строит эмбеддинги нескольких текстов одним запросом (input — массив строк).
+// Векторы возвращаются в порядке texts: позицию каждого вектора сервер указывает в поле index.
+// Векторы из пакета совпадают с векторами одиночных запросов (проверено на nomic-embed-text).
+func (c *EmbeddingClient) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	data, err := c.post(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, service.ErrEmbeddingEmpty
+	}
+	if len(data) != len(texts) {
+		return nil, service.ErrEmbeddingUnavailable
+	}
+
+	out := make([][]float32, len(texts))
+	for _, d := range data {
+		if d.Index < 0 || d.Index >= len(texts) || out[d.Index] != nil {
+			return nil, service.ErrEmbeddingUnavailable
+		}
+		if len(d.Embedding) == 0 {
+			return nil, service.ErrEmbeddingEmpty
+		}
+		out[d.Index] = d.Embedding
+	}
+	return out, nil
+}
+
+// post отправляет запрос к /embeddings и возвращает элементы data ответа.
+func (c *EmbeddingClient) post(ctx context.Context, input any) ([]embeddingData, error) {
+	body, err := json.Marshal(embeddingRequest{Model: c.model, Input: input})
 	if err != nil {
 		return nil, service.ErrInternalError
 	}
@@ -77,10 +120,5 @@ func (c *EmbeddingClient) Embed(ctx context.Context, text string) ([]float32, er
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, service.ErrEmbeddingUnavailable
 	}
-
-	if len(out.Data) == 0 || len(out.Data[0].Embedding) == 0 {
-		return nil, service.ErrEmbeddingEmpty
-	}
-
-	return out.Data[0].Embedding, nil
+	return out.Data, nil
 }

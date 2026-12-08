@@ -8,6 +8,7 @@ import (
 
 	"semantic-llm-proxy/internal/cache/eviction"
 	"semantic-llm-proxy/internal/domain/model"
+	"semantic-llm-proxy/internal/vecmath"
 )
 
 // Store — in-memory кэш: линейный поиск по всем записям и подключаемая политика вытеснения.
@@ -62,7 +63,7 @@ func (s *Store) Lookup(_ context.Context, embedding []float32, threshold float32
 		if ttl > 0 && now.Sub(e.CreatedAt) >= ttl {
 			continue // истекла; удалит очистка или следующая запись в кэш
 		}
-		sim := cosineSimilarity(embedding, e.Embedding)
+		sim := vecmath.Cosine(embedding, e.Embedding)
 		if sim >= threshold && (!found || sim > bestSim) {
 			bestID, bestSim, found = e.ID, sim, true
 		}
