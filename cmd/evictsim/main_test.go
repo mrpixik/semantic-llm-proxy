@@ -94,6 +94,31 @@ func TestJainIndex(t *testing.T) {
 	assert.False(t, math.IsNaN(jainIndex(map[int]int{}, map[int]int{}, 1)))
 }
 
+// При равной популярности N намерений и ёмкости C любая из формул даёт ровно C/N:
+// симметрия заставляет каждое намерение находиться в кэше с вероятностью C/N.
+func TestCharacteristicTime_UniformPopularityGivesCOverN(t *testing.T) {
+	const n, c = 1000, 250
+	rates := make([]float64, n)
+	for i := range rates {
+		rates[i] = 1.0 / n
+	}
+	pop := popularity{rates: rates}
+
+	for name, h := range map[string]func(l, t float64) float64{"lru": lruHit, "fifo": fifoHit} {
+		tc := characteristicTime(pop, c, h)
+		assert.InDelta(t, float64(c)/n, hitRatio(pop, tc, h), 1e-9, name)
+	}
+}
+
+func TestCharacteristicTime_OneOffsShrinkTheCache(t *testing.T) {
+	pop := popularity{rates: []float64{0.5, 0.2}}
+	withScans := popularity{rates: []float64{0.5, 0.2}, oneOff: 0.3}
+
+	assert.Less(t, characteristicTime(withScans, 1.5, lruHit), characteristicTime(pop, 1.5, lruHit),
+		"one-off requests take space, so entries stay in the cache for less time")
+	assert.True(t, math.IsInf(characteristicTime(pop, 3, lruHit), 1), "capacity above the number of intents never evicts")
+}
+
 func TestWeightGrid(t *testing.T) {
 	grid := weightGrid(4)
 	assert.Len(t, grid, 15)

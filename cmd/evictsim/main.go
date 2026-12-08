@@ -170,6 +170,7 @@ func main() {
 	ttlRuns := runAll(jobs, traces, p)
 
 	writeAll(*out, p, capRuns, ttlRuns, weightRows)
+	writeAnalytic(*out, p, capRuns)
 	fmt.Printf("done in %s, results in %s\n", time.Since(start).Round(time.Millisecond), *out)
 }
 
